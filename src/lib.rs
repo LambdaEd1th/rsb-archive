@@ -16,6 +16,7 @@ mod utils;
 pub use edit::{
     PackedRsgInfo, RsbArchiveEdit, RsbPacketSource, RsbPlanEdit, RsbSavePlan, RsgPacketAddition,
     RsgPacketEdit, RsgPacketGroup, RsgPlanAddition, RsgPlanEdit, rebuild_rsb,
+    rebuild_rsb_with_profile,
 };
 pub use error::{Result, RsbError};
 pub use io::reader::Rsb;
@@ -34,10 +35,13 @@ pub use ptx::{
     encode_astc_rgba8, encode_pvrtc_4bpp_rgba8, is_valid_astc_block_size, resolve_rsb_format,
 };
 pub use rsg::{
-    DEFAULT_ZLIB_LEVEL, Part0Info, Part1Extra, Part1Info, RSG_DATA_ALIGNMENT, RSG_FOURCC,
-    RSG_MAGIC, RsgDirectory, RsgEntry, RsgHeader, RsgPart, RsgPayload, RsgSection, UnpackedFile,
-    compress_rsg_zlib, compress_rsg_zlib_with_level, compress_zlib, compress_zlib_with_level,
-    decompress_zlib, decompress_zlib_exact, is_zlib_stream, pack_rsg, unpack_rsg, unpack_rsg_bytes,
+    DEFAULT_ZLIB_LEVEL, DEFAULT_ZSTD_LEVEL, Part0Info, Part1Extra, Part1Info, RSG_DATA_ALIGNMENT,
+    RSG_FOURCC, RSG_MAGIC, RsgCodec, RsgDirectory, RsgEntry, RsgHeader, RsgPart, RsgPayload,
+    RsgProbe, RsgProfile, RsgSection, UnpackedFile, compress_rsg_zlib,
+    compress_rsg_zlib_with_level, compress_rsg_zstd, compress_zlib, compress_zlib_with_level,
+    decompress_rsg_zstd, decompress_zlib, decompress_zlib_exact, is_zlib_stream, pack_rsg,
+    pack_rsg_with_profile, unpack_rsg, unpack_rsg_bytes, unpack_rsg_bytes_with_profile,
+    unpack_rsg_with_profile,
 };
 pub use schema::types::*;
 

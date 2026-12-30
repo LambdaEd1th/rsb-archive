@@ -13,12 +13,15 @@ pub const RSG_FOURCC: [u8; 4] = *b"rsgp";
 /// bytes on disk are `pgsr`.
 pub const RSG_MAGIC: u32 = u32::from_be_bytes(RSG_FOURCC);
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsgHeader {
     /// Semantic FourCC value. Written as a little-endian [`u32`].
     pub magic: u32,
     pub version: u32,
     pub flags: u32,
+    /// Resolved storage convention. This is context, not an extra on-disk field.
+    #[serde(default)]
+    pub profile: super::RsgProfile,
     pub file_offset: u32,
     pub part0_offset: u32,
     pub part0_zlib: u32,
@@ -33,7 +36,34 @@ pub struct RsgHeader {
 impl RsgHeader {
     pub const SIZE: usize = 80;
 
-    /// Reads and validates the fixed 80-byte RSG packet header.
+    /// Attach the archive-level interpretation to an already parsed header.
+    pub fn with_profile(mut self, profile: super::RsgProfile) -> Result<Self> {
+        profile.validate(self.version, self.flags)?;
+        if profile == super::RsgProfile::China
+            && (self.part0_zlib != self.part0_size
+                || (self.flags == 0 && self.part1_zlib != self.part1_size))
+        {
+            return Err(RsbError::Other("raw RSG section length mismatch".into()));
+        }
+        self.profile = profile;
+        Ok(self)
+    }
+
+    /// Parse a complete standalone packet. A texture frame can identify the
+    /// China profile. For general-only packets, use the parent archive profile.
+    pub fn from_packet(packet: &[u8]) -> Result<Self> {
+        let mut header = Self::read_from(&mut &packet[..])?;
+        if let Some(probe) = super::RsgProbe::packet(&header, 0..packet.len() as u64) {
+            let span = probe.range();
+            if probe.matches_header(&packet[span.start as usize..span.end as usize]) {
+                header.profile = super::RsgProfile::China;
+            }
+        }
+        Ok(header)
+    }
+
+    /// Reads the fixed 80-byte header. Defaults to the standard flags until
+    /// the caller attaches the profile detected in the enclosing archive.
     pub fn read_from(reader: &mut impl Read) -> Result<Self> {
         let mut bytes = [0; Self::SIZE];
         reader.read_exact(&mut bytes)?;
@@ -75,6 +105,7 @@ impl RsgHeader {
             magic,
             version,
             flags,
+            profile: super::RsgProfile::Standard,
             file_offset,
             part0_offset,
             part0_zlib,

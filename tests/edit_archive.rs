@@ -827,3 +827,85 @@ fn padding_before_the_first_packet_is_not_an_embedded_manifest() {
         &saved[PACKET_OFFSET as usize..]
     );
 }
+
+#[test]
+fn rebuilds_china_packets_and_keeps_the_raw_manifest_after_removing_textures() {
+    use rsb_archive::{RsgProfile, rebuild_rsb_with_profile, unpack_rsg_bytes_with_profile};
+    let manifest = RsgPacketEdit {
+        packet_index: 0,
+        original_paths: vec!["DATA/OLD.RTON".into(), "DATA/REMOVE.TXT".into()],
+        name: "__MANIFESTGROUP__".into(),
+        version: 4,
+        compression_flags: 2,
+        files: vec![sample_file(
+            "PROPERTIES/RESOURCES.RTON",
+            b"RTON\x01\0\0\0\xffDONE",
+        )],
+    };
+    let source = rebuild_rsb_with_profile(
+        &sample_archive(),
+        &RsbArchiveEdit {
+            packets: vec![manifest],
+            added_packets: vec![RsgPacketAddition {
+                name: "Atlas".into(),
+                version: 4,
+                compression_flags: 2,
+                files: vec![sample_texture("A.PTX", 0, 16, 16)],
+                group: None,
+            }],
+            ptx_infos: Some(vec![RsbPtxInfo {
+                width: 16,
+                height: 16,
+                pitch: 64,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        RsgProfile::China,
+    )
+    .unwrap();
+    let mut archive = Rsb::open(Cursor::new(&source)).unwrap();
+    let infos = archive.read_rsg_info().unwrap();
+    assert_eq!(archive.rsg_profile(&infos).unwrap(), RsgProfile::China);
+    let tex = archive.extract_packet(&infos[1]).unwrap();
+    let data = b"RTON\x01\0\0\0\xffDONE";
+    let changed = rebuild_rsb(
+        &source,
+        &RsbArchiveEdit {
+            packets: vec![RsgPacketEdit {
+                packet_index: 0,
+                original_paths: vec!["PROPERTIES/RESOURCES.RTON".into()],
+                name: "__MANIFESTGROUP__".into(),
+                version: 4,
+                compression_flags: 2,
+                files: vec![
+                    sample_file("PROPERTIES/RESOURCES.RTON", data),
+                    sample_file("PROPERTIES/TEXT", b"changed"),
+                ],
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut archive = Rsb::open(Cursor::new(&changed)).unwrap();
+    let infos = archive.read_rsg_info().unwrap();
+    assert_eq!(archive.extract_packet(&infos[1]).unwrap(), tex);
+    let raw = archive.extract_packet(&infos[0]).unwrap();
+    let removed = rebuild_rsb(
+        &changed,
+        &RsbArchiveEdit {
+            removed_packets: vec![1],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut archive = Rsb::open(Cursor::new(&removed)).unwrap();
+    let infos = archive.read_rsg_info().unwrap();
+    assert_eq!(infos.len(), 1);
+    let profile = archive.rsg_profile(&infos).unwrap();
+    assert_eq!(profile, RsgProfile::China);
+    assert_eq!(archive.extract_packet(&infos[0]).unwrap(), raw);
+    let files = unpack_rsg_bytes_with_profile(&raw, profile).unwrap();
+    assert_eq!(files[0].data, data);
+    assert_eq!(files[1].data, b"changed");
+}

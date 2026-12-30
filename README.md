@@ -19,7 +19,7 @@ Toolkit UI, a CLI, or an aggregate SDK.
   rewriting the resource/RSG indexes.
 - Add, remove, or replace complete Part-0 RSG packets while rebuilding packet,
   resource-path, group, and auto-pool indices.
-- Pack and unpack RSG packet data with PopCap-compatible zlib compression.
+- Read and write standard zlib RSGs and PvZ2 China v4 Zstandard textures.
 - Decode and encode common PTX pixel formats, including ETC1, PVRTC, and ASTC.
 - Serialize public metadata types with Serde.
 - Use generic `Read + Seek` and `Write + Seek` streams instead of filesystem-only
@@ -34,7 +34,10 @@ rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive" }
 
 ASTC and PVRTC decoding and encoding are implemented in pure Rust. They do not
 require a C/C++ compiler or architecture-specific native libraries, and are
-available on WebAssembly.
+available on WebAssembly. RSG storage uses the `zstd` crate, which builds
+libzstd with a C compiler. WebAssembly builds need Clang and LLVM ar with
+wasm32 support (`CC_wasm32_unknown_unknown=clang` and
+`AR_wasm32_unknown_unknown=llvm-ar`).
 
 ### Optional WGPU acceleration
 
@@ -166,7 +169,7 @@ fn main() -> rsb_archive::Result<()> {
 }
 ```
 
-The compression flags select the RSG sections stored as zlib streams.
+`pack_rsg` uses the standard two-bit compression flags.
 
 | Flag | Part 0 | Part 1 |
 | --- | --- | --- |
@@ -174,6 +177,44 @@ The compression flags select the RSG sections stored as zlib streams.
 | `1` | raw | zlib |
 | `2` | zlib | raw |
 | `3` | zlib | zlib |
+
+### PvZ2 China v4
+
+Resolve the profile once per archive. In `RsgProfile::China`, Part 0 is raw
+and the entire flag selects Part 1 storage. Values `0`, `1` and `2` mean
+raw, zlib and Zstandard respectively. Zstandard sections contain one frame
+followed by zero padding to 4096 bytes. Padding can make the stored size
+equal to or greater than the decoded size.
+
+```rust,no_run
+use rsb_archive::{Rsb, unpack_rsg_bytes_with_profile};
+use std::fs::File;
+
+fn main() -> rsb_archive::Result<()> {
+    let mut archive = Rsb::open(File::open("main.rsb")?)?;
+    let packets = archive.read_rsg_info()?;
+    let profile = archive.rsg_profile(&packets)?;
+    for packet in packets {
+        let raw = archive.extract_packet(&packet)?;
+        let files = unpack_rsg_bytes_with_profile(&raw, profile)?;
+        println!("{} has {} entries", packet.name, files.len());
+    }
+    Ok(())
+}
+```
+
+`RsgProfile::detect` probes a few texture frames and recognizes a raw
+flag-2 RTON v1 manifest when the last Zstandard texture has been removed.
+`RsgProfile::probes` exposes the same bounded ranges for asynchronous reads.
+For a fixed header, call `RsgHeader::read_from(reader)?.with_profile(profile)?`.
+Use `section.codec` to distinguish raw, zlib and Zstandard data.
+
+A standalone flag-2 RSG with only ordinary files is ambiguous. Automatic
+reads default to standard storage without a positive marker. Use
+`unpack_rsg_with_profile` or `unpack_rsg_bytes_with_profile` for known China
+packets. Use `pack_rsg_with_profile` and `RsbArchiveEdit::prepare_with_profile`
+for writes. `rebuild_rsb` detects the source profile, and
+`rebuild_rsb_with_profile` accepts an explicit choice.
 
 ## Read a single RSG entry
 
@@ -296,11 +337,13 @@ assert_eq!(decompress_zlib_exact(&stored_section, source.len())?, source);
 # Ok::<(), rsb_archive::RsbError>(())
 ```
 
-The real-file integration test accepts any RSB through an environment variable
-and automatically skips when no sample is available:
+Set `RSB_ARCHIVE_REAL_SAMPLE` to a standard zlib bundle and
+`RSB_ARCHIVE_CHINA_SAMPLE` to a China v4 bundle containing Zstandard textures.
+The real-file tests skip any sample that is unavailable.
 
 ```sh
 RSB_ARCHIVE_REAL_SAMPLE=/path/to/main.rsb \
+RSB_ARCHIVE_CHINA_SAMPLE=/path/to/china/config.rsb \
     cargo test -p rsb-archive --all-features --test real_rsb -- --nocapture
 ```
 

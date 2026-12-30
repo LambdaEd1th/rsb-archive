@@ -1,3 +1,4 @@
+use super::{RsgCodec, RsgPart, RsgProfile};
 use crate::error::{Result, RsbError};
 use crate::rsg::types::{Part0Info, Part1Info, RSG_MAGIC, RsgPayload, UnpackedFile};
 use crate::rsg::zlib::{DEFAULT_ZLIB_LEVEL, RSG_DATA_ALIGNMENT, padding_for_data_len};
@@ -29,28 +30,39 @@ fn write_files(writer: &mut impl Write, files: &[UnpackedFile], textures: bool) 
     Ok(())
 }
 
-/// Stream a partition straight to the destination, including the zero padding
-/// after each file. Compressed sections have an additional outer alignment.
+/// Stream raw and zlib data. Zstandard uses one contiguous, file-aligned
+/// input to reproduce the game's frame layout.
 fn write_partition(
     writer: &mut (impl Write + Seek),
     files: &[UnpackedFile],
     textures: bool,
-    compress: bool,
+    codec: RsgCodec,
     size: u32,
 ) -> Result<u32> {
     if size == 0 {
         return Ok(0);
     }
-    if !compress {
-        write_files(writer, files, textures)?;
-        return Ok(size);
-    }
     let start = writer.stream_position()?;
-    let mut encoder = ZlibEncoder::new(&mut *writer, Compression::new(DEFAULT_ZLIB_LEVEL));
-    write_files(&mut encoder, files, textures)?;
-    encoder
-        .finish()
-        .map_err(|source| RsbError::ZlibCompression { source })?;
+    match codec {
+        RsgCodec::Raw => {
+            write_files(writer, files, textures)?;
+            return Ok(size);
+        }
+        RsgCodec::Zlib => {
+            let mut encoder = ZlibEncoder::new(&mut *writer, Compression::new(DEFAULT_ZLIB_LEVEL));
+            write_files(&mut encoder, files, textures)?;
+            encoder
+                .finish()
+                .map_err(|source| RsbError::ZlibCompression { source })?;
+        }
+        RsgCodec::Zstd => {
+            let mut data = Vec::with_capacity(size as usize);
+            write_files(&mut data, files, textures)?;
+            let stored = super::zstd::compress_rsg_zstd(&data)?;
+            writer.write_all(&stored)?;
+            return position(writer, start);
+        }
+    }
     let stored = position(writer, start)?;
     writer.write_all(&ZEROS[..padding_for_data_len(stored as usize)?])?;
     position(writer, start)
@@ -62,14 +74,20 @@ pub fn pack_rsg<W: Write + Seek>(
     version: u32,
     flags: u32,
 ) -> Result<()> {
-    if flags > 3 {
-        return Err(RsbError::InvalidCompression(flags));
-    }
-    if !matches!(version, 3 | 4) {
-        return Err(RsbError::InvalidVersion(version));
-    }
+    pack_rsg_with_profile(writer, files, version, flags, RsgProfile::Standard)
+}
 
-    // Compute all offsets before writing, without staging either partition.
+/// Encode with the storage convention of the enclosing bundle.
+pub fn pack_rsg_with_profile<W: Write + Seek>(
+    writer: &mut W,
+    files: &[UnpackedFile],
+    version: u32,
+    flags: u32,
+    profile: RsgProfile,
+) -> Result<()> {
+    profile.validate(version, flags)?;
+
+    // Compute all offsets and validate the directory before writing.
     let mut sizes = [0_u32; 2];
     let mut entries = Vec::with_capacity(files.len());
     for file in files {
@@ -108,9 +126,21 @@ pub fn pack_rsg<W: Write + Seek>(
     let list_end = position(writer, start)?;
     writer.write_all(&ZEROS[..padding_for_data_len(list_end as usize)?])?;
     let general = position(writer, start)?;
-    let stored0 = write_partition(writer, files, false, flags & 2 != 0, sizes[0])?;
+    let stored0 = write_partition(
+        writer,
+        files,
+        false,
+        profile.codec(flags, RsgPart::General),
+        sizes[0],
+    )?;
     let texture = position(writer, start)?;
-    let stored1 = write_partition(writer, files, true, flags & 1 != 0, sizes[1])?;
+    let stored1 = write_partition(
+        writer,
+        files,
+        true,
+        profile.codec(flags, RsgPart::Texture),
+        sizes[1],
+    )?;
     let end = position(writer, start)?;
     writer.seek(SeekFrom::Start(start))?;
     // file_offset is the aligned end of the index, the same as Part 0's start.

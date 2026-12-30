@@ -5,7 +5,9 @@ mod metadata;
 mod plan;
 mod validate;
 
-use crate::{Result, Rsb, RsbError, RsbPtxInfo, RsgHeader, UnpackedFile, pack_rsg};
+use crate::{
+    Result, Rsb, RsbError, RsbPtxInfo, RsgHeader, RsgProfile, UnpackedFile, pack_rsg_with_profile,
+};
 pub use plan::{RsbPacketSource, RsbSavePlan};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
@@ -104,11 +106,13 @@ impl PackedRsgInfo {
         files: &[UnpackedFile],
         version: u32,
         flags: u32,
+        profile: RsgProfile,
     ) -> Result<Self> {
         let mut writer = Cursor::new(Vec::new());
-        pack_rsg(&mut writer, files, version, flags)?;
+        pack_rsg_with_profile(&mut writer, files, version, flags, profile)?;
         let packet = writer.into_inner();
-        let info = Self::from_packet(buffers.len(), &packet)?;
+        let mut info = Self::from_packet(buffers.len(), &packet)?;
+        info.header.profile = profile;
         buffers.push(packet);
         Ok(info)
     }
@@ -143,6 +147,11 @@ pub struct RsbPlanEdit {
 impl RsbArchiveEdit {
     /// Encode changed packets once and keep them separate from their layout.
     pub fn prepare(&self) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
+        self.prepare_with_profile(RsgProfile::Standard)
+    }
+
+    /// Prepare replacements and additions with the same storage rules.
+    pub fn prepare_with_profile(&self, profile: RsgProfile) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
         let mut buffers = Vec::new();
         let mut edit = RsbPlanEdit {
             removed_packets: self.removed_packets.clone(),
@@ -159,6 +168,7 @@ impl RsbArchiveEdit {
                     &packet.files,
                     packet.version,
                     packet.compression_flags,
+                    profile,
                 )?),
             });
         }
@@ -171,6 +181,7 @@ impl RsbArchiveEdit {
                     &packet.files,
                     packet.version,
                     packet.compression_flags,
+                    profile,
                 )?,
             });
         }
@@ -181,6 +192,20 @@ impl RsbArchiveEdit {
 /// Rebuild an in-memory bundle. Unchanged RSGs are copied from the original
 /// slice. Streaming writers can call [`RsbSavePlan::build`] directly.
 pub fn rebuild_rsb(source: &[u8], edit: &RsbArchiveEdit) -> Result<Vec<u8>> {
+    rebuild(source, edit, None)
+}
+
+/// Rebuild an archive whose storage convention is already known, including
+/// a China bundle that no longer contains any Zstandard textures.
+pub fn rebuild_rsb_with_profile(
+    source: &[u8],
+    edit: &RsbArchiveEdit,
+    profile: RsgProfile,
+) -> Result<Vec<u8>> {
+    rebuild(source, edit, Some(profile))
+}
+
+fn rebuild(source: &[u8], edit: &RsbArchiveEdit, profile: Option<RsgProfile>) -> Result<Vec<u8>> {
     let mut archive = Rsb::open(Cursor::new(source))?;
     archive.header.metadata_length(source.len() as u64)?;
     let infos = archive.read_rsg_info()?;
@@ -194,7 +219,11 @@ pub fn rebuild_rsb(source: &[u8], edit: &RsbArchiveEdit) -> Result<Vec<u8>> {
             "invalid RSB metadata or first packet offset".into(),
         ));
     }
-    let (edit, buffers) = edit.prepare()?;
+    let profile = match profile {
+        Some(profile) => profile,
+        None => archive.rsg_profile(&infos)?,
+    };
+    let (edit, buffers) = edit.prepare_with_profile(profile)?;
     let plan = RsbSavePlan::from_index(
         source[..end as usize].to_vec(),
         source.len() as u64,

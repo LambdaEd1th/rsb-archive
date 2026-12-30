@@ -106,7 +106,7 @@ pub struct RsgDirectory {
 impl RsgDirectory {
     /// Inspect an in-memory packet without decoding either partition.
     pub fn from_packet(packet: &[u8]) -> Result<(RsgHeader, Self)> {
-        let header = RsgHeader::read_from(&mut Cursor::new(packet))?;
+        let header = RsgHeader::from_packet(packet)?;
         let directory = Self::parse(&header, &packet[header.directory_range(packet.len())?])?;
         Ok((header, directory))
     }

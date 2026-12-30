@@ -21,12 +21,9 @@ impl PackedRsgInfo {
         if self.header.magic != crate::RSG_MAGIC {
             return Err(RsbError::Other("invalid packed RSG signature".into()));
         }
-        if self.header.version != 3 && self.header.version != 4 {
-            return Err(RsbError::InvalidVersion(self.header.version));
-        }
-        if self.header.flags > 3 {
-            return Err(RsbError::InvalidCompression(self.header.flags));
-        }
+        self.header
+            .profile
+            .validate(self.header.version, self.header.flags)?;
         if self.length < crate::RsgHeader::SIZE || self.length > u32::MAX as usize {
             return Err(RsbError::Other("invalid packed RSG length".into()));
         }

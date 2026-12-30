@@ -30,6 +30,8 @@ pub enum RsbError {
     },
     #[error("Zlib output size mismatch: expected {expected} bytes, found {actual}")]
     ZlibSizeMismatch { expected: usize, actual: usize },
+    #[error("RSG Zstandard error: {0}")]
+    Zstd(String),
     #[error("Other: {0}")]
     Other(String),
     #[error("Deserialization error: {0}")]

@@ -121,3 +121,34 @@ fn decompresses_zlib_sections_from_a_real_rsb() -> Result<(), Box<dyn std::error
     );
     Ok(())
 }
+
+#[test]
+fn reads_china_texture_and_general_packets_using_one_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rsb_archive::{RsgCodec, RsgHeader, RsgPart, RsgProfile, unpack_rsg_bytes_with_profile};
+
+    let Some(path) = env::var_os("RSB_ARCHIVE_CHINA_SAMPLE") else {
+        return Ok(());
+    };
+    let mut archive = Rsb::open(File::open(path)?)?;
+    let packets = archive.read_rsg_info()?;
+    let profile = archive.rsg_profile(&packets)?;
+    assert_eq!(profile, RsgProfile::China);
+    let mut zstd = 0;
+    for info in packets {
+        let packet = archive.extract_packet(&info)?;
+        let header = RsgHeader::read_from(&mut &packet[..])?.with_profile(profile)?;
+        assert_eq!(header.section(RsgPart::General).codec, RsgCodec::Raw);
+        let textures = header.section(RsgPart::Texture);
+        if textures.size != 0 && textures.codec == RsgCodec::Zstd {
+            zstd += 1;
+        }
+        let files = unpack_rsg_bytes_with_profile(&packet, profile)?;
+        assert_eq!(
+            files.iter().filter(|file| file.is_part1).count(),
+            info.ptx_number as usize
+        );
+    }
+    assert!(zstd > 0);
+    Ok(())
+}

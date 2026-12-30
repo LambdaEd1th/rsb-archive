@@ -281,6 +281,12 @@ impl<R: Read + Seek> Rsb<R> {
         Ok(ResourcesDescription { groups })
     }
 
+    /// Resolve packet storage once after reading the RSG table. The probe
+    /// checks a bounded sample of texture data and restores the cursor.
+    pub fn rsg_profile(&mut self, infos: &[RsgInfo]) -> Result<crate::RsgProfile> {
+        crate::RsgProfile::detect(&mut self.reader, self.header.version, infos, u64::MAX)
+    }
+
     pub fn extract_packet(&mut self, info: &RsgInfo) -> Result<Vec<u8>> {
         if info.rsg_length == 0 {
             return Ok(Vec::new());
