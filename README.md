@@ -34,10 +34,9 @@ rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive" }
 
 ASTC and PVRTC decoding and encoding are implemented in pure Rust. They do not
 require a C/C++ compiler or architecture-specific native libraries, and are
-available on WebAssembly. RSG storage uses the `zstd` crate, which builds
-libzstd with a C compiler. WebAssembly builds need Clang and LLVM ar with
-wasm32 support (`CC_wasm32_unknown_unknown=clang` and
-`AR_wasm32_unknown_unknown=llvm-ar`).
+available on WebAssembly. RSG storage uses `flate2` with its default Rust
+backend for zlib and `zstd-native` with the `portable` feature for Zstandard.
+Neither codec requires a C compiler, including on `wasm32-unknown-unknown`.
 
 ### Optional WGPU acceleration
 

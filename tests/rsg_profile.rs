@@ -176,9 +176,16 @@ fn checks_frame_boundaries_declared_lengths_and_padding() {
     for size in [0, 4095, 4097, u32::MAX] {
         assert!(decompress_rsg_zstd(&frame, size).is_err());
     }
-    let no_size = zstd::stream::encode_all(&data[..], 1).unwrap();
+    // Independent Zstandard fixture with a 4 KiB window and no content size.
+    let no_size = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x10, 0x95, 0x00, 0x00, 0x58, 0x4c, 0x61, 0x77, 0x6e, 0x46,
+        0x6f, 0x72, 0x67, 0x65, 0x2d, 0x61, 0x01, 0x00, 0xf2, 0xf7, 0x81, 0x17,
+    ];
     assert_eq!(decompress_rsg_zstd(&no_size, 4096).unwrap(), data);
     assert!(decompress_rsg_zstd(&no_size, 4095).is_err());
+    let mut oversized_window = no_size;
+    oversized_window[5] = 0x70; // 16 MiB window, well above the 8 MiB minimum limit.
+    assert!(decompress_rsg_zstd(&oversized_window, 4096).is_err());
 }
 
 #[test]

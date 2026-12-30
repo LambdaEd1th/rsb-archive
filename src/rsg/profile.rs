@@ -246,7 +246,7 @@ impl RsgProbe {
             Marker::Manifest => prefix == b"RTON\x01\0\0\0",
             Marker::Texture(expected) => {
                 prefix.starts_with(&FRAME_MAGIC)
-                    && matches!(zstd::zstd_safe::get_frame_content_size(prefix),
+                    && matches!(zstd_native::content_size(prefix),
                     Ok(Some(size)) if size == u64::from(expected))
             }
         }
