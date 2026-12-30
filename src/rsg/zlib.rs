@@ -63,7 +63,11 @@ pub fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Decompresses a zlib stream and verifies its exact output size.
 pub fn decompress_zlib_exact(data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
-    let output = decompress_zlib(data)?;
+    let mut output = Vec::with_capacity(expected_size.min(8 * 1024 * 1024).saturating_add(1));
+    ZlibDecoder::new(data)
+        .take((expected_size as u64).saturating_add(1))
+        .read_to_end(&mut output)
+        .map_err(|source| RsbError::ZlibDecompression { source })?;
     if output.len() != expected_size {
         return Err(RsbError::ZlibSizeMismatch {
             expected: expected_size,

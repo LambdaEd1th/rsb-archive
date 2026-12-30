@@ -1,4 +1,5 @@
 use crate::error::{Result, RsbError};
+use crate::schema::records::{COMPOSITE_STRIDE, NAME_BYTES, POOL_STRIDE, RSG_STRIDE};
 use crate::schema::types::*;
 use byteorder::{LE, WriteBytesExt};
 use std::collections::HashMap;
@@ -96,19 +97,8 @@ impl<W: Write + Seek> RsbWriter<W> {
             } else {
                 let off = part3_buf.len() as u32;
                 string_pool.insert(s.to_string(), off);
-                // Strings in Part 3 are null-terminated?
-                // Sen: writeStringByEmpty -> writes string + null? Or just string if empty?
-                // Sen: writeStringByEmpty() writes length-prefixed? No, SenBuffer string read/write usually varies.
-                // Sen Read: getStringByEmpty -> Reads until null or based on some structure.
-                // Sen Read: readStringByEmpty -> reads until \0.
-                // Sen Write: writeStringByEmpty -> Writes chars then \0.
-                // Let's assume null-terminated.
-                if s.is_empty() {
-                    part3_buf.write_u8(0)?;
-                } else {
-                    part3_buf.write_all(s.as_bytes())?;
-                    part3_buf.write_u8(0)?;
-                }
+                part3_buf.write_all(s.as_bytes())?;
+                part3_buf.write_u8(0)?;
                 Ok(off)
             }
         };
@@ -186,22 +176,22 @@ impl<W: Write + Seek> RsbWriter<W> {
                     part2_buf.write_u32::<LE>(resource.properties.len() as u32)?;
 
                     // Write PTX optional info
-                    if resource.res_type == 0 {
+                    if resource.res_type == 0
+                        && let Some(ptx) = &resource.ptx_info
+                    {
                         let ptx_begin = part2_buf.len() as u32;
-                        if let Some(ptx) = &resource.ptx_info {
-                            part2_buf.write_u16::<LE>(ptx.imagetype.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.aflags.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.x.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.y.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.ax.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.ay.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.aw.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.ah.parse().unwrap_or(0))?;
-                            part2_buf.write_u16::<LE>(ptx.rows.parse().unwrap_or(1))?;
-                            part2_buf.write_u16::<LE>(ptx.cols.parse().unwrap_or(1))?;
-                            let parent_off = add_string(&ptx.parent)?;
-                            part2_buf.write_u32::<LE>(parent_off)?;
-                        }
+                        part2_buf.write_u16::<LE>(ptx.imagetype.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.aflags.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.x.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.y.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.ax.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.ay.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.aw.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.ah.parse().unwrap_or(0))?;
+                        part2_buf.write_u16::<LE>(ptx.rows.parse().unwrap_or(1))?;
+                        part2_buf.write_u16::<LE>(ptx.cols.parse().unwrap_or(1))?;
+                        let parent_off = add_string(&ptx.parent)?;
+                        part2_buf.write_u32::<LE>(parent_off)?;
                         let ptx_end = part2_buf.len() as u32;
 
                         // Go back and fill offsets
@@ -233,185 +223,111 @@ impl<W: Write + Seek> RsbWriter<W> {
         // Write buffers to writer and update header
         // Align writer to verify?
 
-        header.part1_begin_offset = self.writer.stream_position()? as u32;
+        header.part1_begin_offset = self.offset()?;
         self.writer.write_all(&part1_buf)?;
 
-        header.part2_begin_offset = self.writer.stream_position()? as u32;
+        header.part2_begin_offset = self.offset()?;
         self.writer.write_all(&part2_buf)?;
 
-        header.part3_begin_offset = self.writer.stream_position()? as u32;
+        header.part3_begin_offset = self.offset()?;
         self.writer.write_all(&part3_buf)?;
 
         Ok(())
     }
 
     pub fn write_file_list(&mut self, file_list: &[FileListInfo]) -> Result<(u32, u32)> {
-        let start_offset = self.writer.stream_position()? as u32;
+        let start_offset = self.offset()?;
 
-        let items: Vec<(String, i32)> = file_list
-            .iter()
-            .map(|info| (info.name_path.clone(), info.pool_index))
-            .collect();
-
-        use crate::schema::file_list::write_file_list;
-        write_file_list(&mut self.writer, start_offset as u64, &items)?;
-
-        let end_offset = self.writer.stream_position()? as u32;
+        crate::schema::file_list::write_entries(
+            &mut self.writer,
+            file_list
+                .iter()
+                .map(|info| (info.name_path.as_str(), &info.pool_index)),
+        )?;
+        let end_offset = self.offset()?;
         Ok((start_offset, end_offset - start_offset))
     }
 
-    pub fn write_composite_info(&mut self, composite_info: &[CompositeInfo]) -> Result<(u32, u32)> {
-        let start_offset = self.writer.stream_position()? as u32;
-        let composite_number = composite_info.len() as u32;
-        let each_length = 1156;
-
-        for info in composite_info {
-            let item_start = self.writer.stream_position()?;
-
-            let name = if info.is_composite {
-                info.name.clone()
-            } else {
-                format!("{}_CompositeShell", info.name)
-            };
-
-            self.write_string_fixed(&name, 128)?;
-
-            // Skip to packet info
-            self.writer
-                .seek(std::io::SeekFrom::Start(item_start + 128))?;
-
-            for pkt in &info.packet_info {
-                self.writer.write_i32::<LE>(pkt.packet_index)?;
-                // Category[0] as int, Category[1] as string(4)
-                let cat0 = pkt.category[0].parse::<i32>().unwrap_or(0);
-                self.writer.write_i32::<LE>(cat0)?;
-
-                let mut cat1_bytes: [u8; 4] = [0u8; 4];
-                let bytes = pkt.category[1].as_bytes();
-                if !bytes.is_empty() {
-                    let len = std::cmp::min(bytes.len(), 4);
-                    cat1_bytes[..len].copy_from_slice(&bytes[..len]);
+    pub fn write_composite_info(&mut self, composites: &[CompositeInfo]) -> Result<(u32, u32)> {
+        let start = self.offset()?;
+        for group in composites {
+            if group.packet_info.len() > 64 {
+                return Err(RsbError::Other("composite group exceeds 64 packets".into()));
+            }
+            let mut record = [0; COMPOSITE_STRIDE];
+            let name = group.storage_name();
+            super::fixed_name(&mut record[..NAME_BYTES], &name)?;
+            for (packet, entry) in group
+                .packet_info
+                .iter()
+                .zip(record[128..1152].as_chunks_mut::<16>().0.iter_mut())
+            {
+                entry[..4].copy_from_slice(&packet.packet_index.to_le_bytes());
+                let category = packet.category[0].parse::<i32>().unwrap_or_default();
+                entry[4..8].copy_from_slice(&category.to_le_bytes());
+                let language = packet.category[1].as_bytes();
+                if language.len() > 4 {
+                    return Err(RsbError::Other("RSG locale exceeds four bytes".into()));
                 }
-                self.writer.write_all(&cat1_bytes)?;
-                self.writer.write_u32::<LE>(0)?; // Padding 4 bytes? Sen does writeNull(4) after
+                entry[8..8 + language.len()].copy_from_slice(language);
             }
-
-            // Write subheader info at end of struct
-            self.writer.seek(std::io::SeekFrom::Start(
-                item_start + each_length as u64 - 8,
-            ))?;
-            // Padding checks in Sen: compositeInfo.writeNull(1024 - (subgroupLength * 16));
-            // Then writeInt32LE(subgroupLength);
-            // We need to match this layout.
-            // 128 (Name) + 16 * packet_info.len() + Padding + 4 (Count) = 1156?
-            // 128 + 1024 + 4 = 1156. Correct.
-
-            self.writer.write_u32::<LE>(0)?; // Padding? Sen writes at end-4
-            self.writer.write_u32::<LE>(info.packet_info.len() as u32)?;
-
-            // Fill padding if needed, but we seeked so spaces should be 0 if pre-allocated or we need to ensure size
-            let current = self.writer.stream_position()?;
-            if current < item_start + each_length as u64 {
-                let pad = (item_start + each_length as u64) - current;
-                self.writer.write_all(&vec![0u8; pad as usize])?;
-            }
+            record[1152..].copy_from_slice(&(group.packet_info.len() as u32).to_le_bytes());
+            self.writer.write_all(&record)?;
         }
-
-        let end_offset = self.writer.stream_position()? as u32;
-        // Verify alignment/size
-        if (end_offset - start_offset) != composite_number * each_length {
-            // Force alignment if needed, though loop should handle it
-        }
-
-        Ok((start_offset, each_length))
+        Ok((start, COMPOSITE_STRIDE as u32))
     }
 
-    pub fn write_autopool_info(&mut self, autopool_info: &[AutoPoolInfo]) -> Result<(u32, u32)> {
-        let start_offset = self.writer.stream_position()? as u32;
-        let each_length = 152;
-
-        for info in autopool_info {
-            let item_start = self.writer.stream_position()?;
-            self.write_string_fixed(&info.name, 128)?;
-
-            self.writer.write_u32::<LE>(info.part0_size)?;
-            self.writer.write_u32::<LE>(info.part1_size)?;
-
-            // Pad to next
-            let current = self.writer.stream_position()?;
-            let end = item_start + each_length as u64;
-            if current < end {
-                self.writer
-                    .write_all(&vec![0u8; (end - current) as usize])?;
-            }
+    pub fn write_autopool_info(&mut self, pools: &[AutoPoolInfo]) -> Result<(u32, u32)> {
+        let start = self.offset()?;
+        for pool in pools {
+            let mut record = [0; POOL_STRIDE];
+            super::fixed_name(&mut record[..NAME_BYTES], &pool.name)?;
+            record[128..132].copy_from_slice(&pool.part0_size.to_le_bytes());
+            record[132..136].copy_from_slice(&pool.part1_size.to_le_bytes());
+            record[136..140].copy_from_slice(&1u32.to_le_bytes());
+            self.writer.write_all(&record)?;
         }
-
-        Ok((start_offset, each_length))
+        Ok((start, POOL_STRIDE as u32))
     }
 
-    // Refactored RSG Info Writer
     pub fn write_rsg_info(
         &mut self,
-        rsg_infos: &[RsgInfo],
+        infos: &[RsgInfo],
         ptx_counts: &[(u32, u32)],
     ) -> Result<(u32, u32)> {
-        let start_offset = self.writer.stream_position()? as u32;
-        let each_length = 204;
-
-        for (i, info) in rsg_infos.iter().enumerate() {
-            let item_start = self.writer.stream_position()?;
-
-            self.write_string_fixed(&info.name, 128)?;
-
-            self.writer.write_u32::<LE>(info.rsg_offset)?;
-            self.writer.write_u32::<LE>(info.rsg_length)?;
-            self.writer.write_i32::<LE>(info.pool_index)?;
-
-            // PacketHeadInfo (32 bytes) - usually extracted from RSG
-            if let Some(head) = &info.packet_head_info {
-                if head.len() >= 32 {
-                    self.writer.write_all(&head[..32])?;
-                } else {
-                    self.writer.write_all(head)?;
-                    self.writer.write_all(&vec![0u8; 32 - head.len()])?;
-                }
-            } else {
-                self.writer.write_all(&[0u8; 32])?;
-            }
-
-            // Offsets and Size
-            // Sen writes:
-            // rsgInfo.writeInt32LE((int)RSGFile.readInt32LE(0x20), rsgWriteOffset - 36); --> This is inside packet head info area?
-            // rsgInfo.writeInt32LE(ptxNumber, rsgWriteOffset);
-            // rsgInfo.writeInt32LE(ptxBeforeNumber);
-
-            // We need to write ptx numbers at correct offset.
-            // 204 - 8 = 196 -> ptxNumber
-            // 200 -> ptxBeforeNumber
-
-            self.writer.seek(std::io::SeekFrom::Start(
-                item_start + each_length as u64 - 8,
-            ))?;
-
-            let (ptx_num, ptx_before) = ptx_counts[i];
-            self.writer.write_u32::<LE>(ptx_num)?;
-            self.writer.write_u32::<LE>(ptx_before)?;
-
-            // Ensure full size is written (pad if seek jumped forward, though seek handles it)
-            let end_packet = item_start + each_length as u64;
-            let current = self.writer.stream_position()?;
-            if current < end_packet {
-                self.writer
-                    .write_all(&vec![0u8; (end_packet - current) as usize])?;
-            }
+        let start = self.offset()?;
+        if infos.len() != ptx_counts.len() {
+            return Err(RsbError::Other("each RSG needs a PTX range".into()));
         }
-
-        Ok((start_offset, each_length))
+        for (info, &(count, first)) in infos.iter().zip(ptx_counts) {
+            let mut record = [0; RSG_STRIDE];
+            super::fixed_name(&mut record[..NAME_BYTES], &info.name)?;
+            record[128..132].copy_from_slice(&info.rsg_offset.to_le_bytes());
+            record[132..136].copy_from_slice(&info.rsg_length.to_le_bytes());
+            record[136..140].copy_from_slice(&info.pool_index.to_le_bytes());
+            if let Some(fields) = &info.packet_head_info {
+                let len = fields.len().min(36);
+                record[140..140 + len].copy_from_slice(&fields[..len]);
+                // The mirrored size replaces a reserved word in raw RSG headers.
+                if len >= 20 {
+                    record.copy_within(156..160, 160);
+                }
+            }
+            record[196..200].copy_from_slice(&count.to_le_bytes());
+            record[200..204].copy_from_slice(&first.to_le_bytes());
+            self.writer.write_all(&record)?;
+        }
+        Ok((start, RSG_STRIDE as u32))
     }
 
     pub fn write_ptx_info(&mut self, ptx_infos: &[RsbPtxInfo], each_len: u32) -> Result<u32> {
-        let start_offset = self.writer.stream_position()? as u32;
+        let start_offset = self.offset()?;
 
+        if !ptx_infos.is_empty() && !matches!(each_len, 16 | 20 | 24) {
+            return Err(RsbError::Other(format!(
+                "unsupported PTX record length {each_len}"
+            )));
+        }
         for info in ptx_infos {
             self.writer.write_i32::<LE>(info.width)?;
             self.writer.write_i32::<LE>(info.height)?;
@@ -430,12 +346,8 @@ impl<W: Write + Seek> RsbWriter<W> {
         Ok(start_offset)
     }
 
-    fn write_string_fixed(&mut self, s: &str, len: usize) -> Result<()> {
-        let mut bytes = vec![0u8; len];
-        let src = s.as_bytes();
-        let copy_len = std::cmp::min(src.len(), len - 1); // Leave space for null? Sen writes nulls after string length
-        bytes[..copy_len].copy_from_slice(&src[..copy_len]);
-        self.writer.write_all(&bytes)?;
-        Ok(())
+    fn offset(&mut self) -> Result<u32> {
+        u32::try_from(self.writer.stream_position()?)
+            .map_err(|_| RsbError::Other("RSB offset exceeds u32".into()))
     }
 }

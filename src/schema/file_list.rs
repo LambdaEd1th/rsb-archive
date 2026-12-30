@@ -24,130 +24,106 @@ pub fn read_file_list<P: FileListPayload, R: Read + Seek>(
     length: u64,
 ) -> Result<Vec<(String, P)>> {
     reader.seek(SeekFrom::Start(start_offset))?;
-    let limit = start_offset + length;
-
-    let mut file_list = Vec::new();
-    let mut name_dict: HashMap<u64, String> = HashMap::new();
-    let mut current_path = String::new();
-
-    while reader.stream_position()? < limit {
-        let char_byte = reader.read_u8()?;
-        let offset_val = reader.read_u24::<LE>()? as u64 * 4;
-
-        // The offset points to a "Sibling" node which shares the same prefix as the current node.
-        // Therefore, we must register the *current* path (before appending char) for that offset.
-        if offset_val != 0 {
-            name_dict.insert(offset_val + start_offset, current_path.clone());
-        }
-
-        if char_byte == 0 {
-            let payload = P::read(reader)?;
-            file_list.push((current_path.clone(), payload));
-
-            // Logic check: When we finish a file (char=0), we might "jump" if this node was a target.
-
-            let current_pos = reader.stream_position()?;
-            if let Some(path) = name_dict.remove(&current_pos) {
-                current_path = path;
+    // Bound both the underlying read-ahead and the logical dictionary offset.
+    let buffer =
+        std::io::BufReader::with_capacity(length.min(64 * 1024) as usize, reader.take(length));
+    let mut input = buffer.take(length);
+    let mut files = Vec::new();
+    let mut branches = HashMap::new();
+    let mut path = String::new();
+    while input.limit() != 0 {
+        let word = input.read_u32::<LE>()?;
+        let ch = word as u8;
+        let sibling = u64::from(word >> 8) * 4;
+        if sibling != 0 {
+            // The sibling uses the prefix before this character.
+            if sibling < length - input.limit() || sibling >= length {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid file-list sibling offset",
+                ));
             }
+            branches.insert(sibling, path.clone());
+        }
+        if ch == 0 {
+            let payload = P::read(&mut input)?;
+            let next = branches
+                .remove(&(length - input.limit()))
+                .unwrap_or_default();
+            files.push((std::mem::replace(&mut path, next), payload));
         } else {
-            current_path.push(char_byte as char);
-            // Note: We ALREADY handled insertion for offset_val above using the prefix.
+            path.push(char::from(ch));
         }
     }
-
-    Ok(file_list)
+    if !path.is_empty() || !branches.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete RSB file-list entry",
+        ));
+    }
+    Ok(files)
 }
 
-pub fn write_file_list<P: FileListPayload + Clone, W: Write + Seek>(
+pub fn write_file_list<P: FileListPayload, W: Write + Seek>(
     writer: &mut W,
     start_offset: u64,
     items: &[(String, P)],
 ) -> Result<()> {
-    // Robust Packer with Prefix Compression
-
-    let mut sorted_items = items.to_vec();
-
-    sorted_items.sort_by_key(|item| item.0.to_uppercase());
-
-    // Track active prefix states: (Path, FilePositionOfOffsetField)
-    // The FilePositionOfOffsetField is where we wrote the 0 that we need to update later.
-    let mut active_prefixes: HashMap<String, u64> = HashMap::new();
-
-    // We also need to track the "current path" state of the artificial parser
-    let mut current_parser_path = String::new();
-
-    for (path, payload) in sorted_items {
-        // Compute LCP between `current_parser_path` and `path`
-
-        // Find split point
-        let mut split_idx = 0;
-        let char_indices: Vec<(usize, char)> = path.char_indices().collect();
-
-        for i in (0..=char_indices.len()).rev() {
-            let prefix = if i == char_indices.len() {
-                path.clone()
-            } else {
-                path[..char_indices[i].0].to_string()
-            };
-
-            if let Some(&instr_pos) = active_prefixes.get(&prefix) {
-                // Found a reusable state!
-                // Update the instruction at `instr_pos` to point to HERE.
-                // Calculate Target Offset: (CurrentPos - start_offset) / 4.
-
-                let current_pos = writer.stream_position()?;
-                let target_val = (current_pos - start_offset) / 4;
-
-                // Update the previous jump instruction
-                let saved_pos = writer.stream_position()?;
-                writer.seek(SeekFrom::Start(instr_pos))?;
-                writer.write_u24::<LE>(target_val as u32)?; // Update the offset
-                writer.seek(SeekFrom::Start(saved_pos))?;
-
-                // Remove from active_prefixes (consumed)
-                active_prefixes.remove(&prefix);
-
-                current_parser_path = prefix;
-                if i < char_indices.len() {
-                    split_idx = i;
-                } else {
-                    split_idx = char_indices.len();
-                }
-                break;
-            }
-        }
-
-        // Write Suffix
-        // Suffix starts after `best_prefix`.
-
-        let suffix_chars = &char_indices[split_idx..];
-
-        for (_, c) in suffix_chars.iter() {
-            // Write Char
-            writer.write_u8(*c as u8)?;
-
-            // Write Placeholder Offset
-            let offset_pos = writer.stream_position()?;
-            writer.write_u24::<LE>(0)?;
-
-            // Record this new state as available for future jumps
-            // State: current_parser_path (before c) is the context for this sibling pointer
-            active_prefixes.insert(current_parser_path.clone(), offset_pos);
-            current_parser_path.push(*c);
-        }
-
-        // Finish string with \0
-        writer.write_u8(0)?;
-        let offset_pos = writer.stream_position()?;
-        writer.write_u24::<LE>(0)?;
-
-        // State after \0 is valid for next item
-        active_prefixes.insert(current_parser_path.clone(), offset_pos);
-
-        // Write Payload
-        payload.write(writer)?;
+    if writer.stream_position()? != start_offset {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "file-list start does not match the stream position",
+        ));
     }
+    write_entries(
+        writer,
+        items.iter().map(|(name, item)| (name.as_str(), item)),
+    )
+}
 
-    Ok(())
+pub(crate) fn write_entries<'a, P: FileListPayload + 'a>(
+    writer: &mut impl Write,
+    items: impl Iterator<Item = (&'a str, &'a P)>,
+) -> Result<()> {
+    use std::io::{Error, ErrorKind};
+    let mut entries = items
+        .map(|(name, payload)| {
+            crate::validate_dictionary_name(name)
+                .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+            let bytes = name.chars().map(|c| c as u8).collect::<Vec<_>>();
+            Ok((bytes, payload))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_by_cached_key(|(name, _)| name.to_ascii_uppercase());
+    // The only live branches are prefixes of the previous item. Each entry
+    // in the stack points to a 24-bit sibling field in the output buffer.
+    let mut output = Vec::new();
+    let mut previous = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (name, payload) in entries {
+        let shared = previous
+            .iter()
+            .zip(&name)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if !stack.is_empty() {
+            let words = output.len() / 4;
+            if words > 0x00ff_ffff || !output.len().is_multiple_of(4) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "RSB dictionary exceeds the 24-bit word offset",
+                ));
+            }
+            let pos = stack[shared];
+            output[pos..pos + 3].copy_from_slice(&(words as u32).to_le_bytes()[..3]);
+            stack.truncate(shared);
+        }
+        for &c in name[shared..].iter().chain(std::iter::once(&0)) {
+            stack.push(output.len() + 1);
+            output.extend_from_slice(&[c, 0, 0, 0]);
+        }
+        payload.write(&mut output)?;
+        previous = name;
+    }
+    writer.write_all(&output)
 }

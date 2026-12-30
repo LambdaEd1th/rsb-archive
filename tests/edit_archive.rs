@@ -515,3 +515,315 @@ fn removes_texture_rsg_packets_and_reindexes_global_metadata() {
     assert_eq!(groups[0].name, "Texture_B");
     assert_eq!(groups[0].packet_info[0].packet_index, 1);
 }
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn check_sizes(bytes: &[u8]) {
+    let mut archive = Rsb::open(Cursor::new(bytes)).unwrap();
+    let records = archive.read_rsg_info().unwrap();
+    let header = &archive.header;
+    for (i, info) in records.iter().enumerate() {
+        let packet = info.rsg_offset as usize;
+        let record = header.rsg_info_begin_offset as usize + i * 204;
+        let pool = header.autopool_info_begin_offset as usize + info.pool_index as usize * 152;
+        assert_eq!(word(bytes, record + 160), word(bytes, packet + 32));
+        assert_eq!(word(bytes, record + 172), word(bytes, packet + 48));
+        assert_eq!(
+            word(bytes, pool + 128),
+            word(bytes, packet + 24) + word(bytes, packet + 32)
+        );
+        assert_eq!(word(bytes, pool + 132), word(bytes, packet + 48));
+    }
+}
+
+fn replace_sample(files: Vec<UnpackedFile>) -> RsbArchiveEdit {
+    RsbArchiveEdit {
+        packets: vec![RsgPacketEdit {
+            packet_index: 0,
+            original_paths: vec!["DATA/OLD.RTON".into(), "DATA/REMOVE.TXT".into()],
+            name: "Sample_Common".into(),
+            version: 4,
+            compression_flags: 3,
+            files,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn keeps_mirrored_sizes_and_unknown_record_bytes_after_edits() {
+    let mut source = sample_archive();
+    source[0x300 + 188] = 73;
+    source[0x500 + 136] = 7;
+    let edit = replace_sample(vec![sample_file("DATA/OLD.RTON", &vec![1; 5000])]);
+    let simple = rebuild_rsb(&source, &edit).unwrap();
+    check_sizes(&simple);
+    let mut structural = edit.clone();
+    structural.added_packets.push(RsgPacketAddition {
+        name: "Atlas".into(),
+        version: 4,
+        compression_flags: 3,
+        files: vec![sample_texture("DATA/ATLAS.PTX", 0, 4, 4)],
+        group: None,
+    });
+    structural.ptx_infos = Some(vec![RsbPtxInfo {
+        width: 4,
+        height: 4,
+        pitch: 16,
+        ..Default::default()
+    }]);
+    let rebuilt = rebuild_rsb(&source, &structural).unwrap();
+    check_sizes(&rebuilt);
+    let h = Rsb::open(Cursor::new(&rebuilt)).unwrap().header;
+    assert_eq!(rebuilt[h.rsg_info_begin_offset as usize + 188], 73);
+    assert_eq!(rebuilt[h.autopool_info_begin_offset as usize + 136], 7);
+    assert_eq!(
+        word(&rebuilt, h.autopool_info_begin_offset as usize + 152 + 136),
+        1
+    );
+    let edit = RsbArchiveEdit {
+        packets: vec![RsgPacketEdit {
+            packet_index: 1,
+            original_paths: vec!["DATA/ATLAS.PTX".into()],
+            name: "Atlas".into(),
+            version: 4,
+            compression_flags: 1,
+            files: vec![sample_texture("DATA/ATLAS.PTX", 0, 64, 64)],
+        }],
+        ptx_infos: Some(vec![RsbPtxInfo {
+            width: 64,
+            height: 64,
+            pitch: 256,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    check_sizes(&rebuild_rsb(&rebuilt, &edit).unwrap());
+}
+
+#[test]
+fn equal_length_replacements_reuse_dictionaries_and_preserve_unknown_fields() {
+    let mut bytes = sample_archive();
+    bytes[8..12].copy_from_slice(b"head");
+    bytes[24..32].copy_from_slice(b"preserve");
+    let before = bytes.clone();
+    for n in 0..5 {
+        let edit = replace_sample(vec![
+            sample_file(r"DATA\OLD.RTON", &[n; 3]),
+            sample_file("DATA/REMOVE.TXT", b"remove"),
+        ]);
+        bytes = rebuild_rsb(&bytes, &edit).unwrap();
+        assert_eq!(word(&bytes, 12), PACKET_OFFSET);
+        assert_eq!(&bytes[8..12], b"head");
+        assert_eq!(&bytes[24..32], b"preserve");
+        assert_eq!(bytes[0x100..0x300], before[0x100..0x300]);
+    }
+}
+
+#[test]
+fn rename_plan_references_original_bytes_and_validates_derived_names() {
+    use rsb_archive::{RsbPacketSource, RsbPlanEdit, RsbSavePlan, RsgPlanEdit};
+    let bytes = sample_archive();
+    let rename = |name: &str| {
+        RsbSavePlan::build(
+            bytes[..4096].to_vec(),
+            bytes.len() as u64,
+            &RsbPlanEdit {
+                packets: vec![RsgPlanEdit {
+                    packet_index: 0,
+                    name: name.into(),
+                    original_paths: vec![],
+                    payload: None,
+                }],
+                ..Default::default()
+            },
+        )
+    };
+    assert!(rename(&"x".repeat(119)).is_err());
+    assert!(rename("测试").is_err());
+    let plan = rename(&"x".repeat(118)).unwrap();
+    assert!(matches!(
+        plan.packets[0],
+        RsbPacketSource::Original { offset: 4096, .. }
+    ));
+    let mut output = Vec::new();
+    plan.write_to(&mut Cursor::new(&bytes), &[] as &[&[u8]], &mut output)
+        .unwrap();
+    assert_eq!(&output[plan.metadata.len()..], &bytes[4096..]);
+    assert!(
+        plan.write_to(
+            &mut Cursor::new(&bytes[..4120]),
+            &[] as &[&[u8]],
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn replacing_a_packet_cannot_claim_another_packets_name_or_path() {
+    let original = sample_archive();
+    let bytes = rebuild_rsb(
+        &original,
+        &RsbArchiveEdit {
+            added_packets: vec![RsgPacketAddition {
+                name: "other".into(),
+                version: 4,
+                compression_flags: 2,
+                group: None,
+                files: vec![sample_file("DATA/OTHER", b"data")],
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut edit = replace_sample(vec![sample_file("PATH", b"value")]);
+    edit.packets[0].name = "OtHer".into();
+    assert!(rebuild_rsb(&bytes, &edit).is_err());
+    edit.packets[0].name = "First".into();
+    edit.packets[0].files[0].path = r"data\other".into();
+    edit.packets[0].original_paths.push("data/other".into());
+    assert!(rebuild_rsb(&bytes, &edit).is_err());
+}
+
+#[test]
+fn moving_a_dictionary_keeps_the_embedded_manifest_offsets_relative_to_the_new_boundary() {
+    let mut bytes = sample_archive();
+    let mut h = Rsb::open(Cursor::new(&bytes)).unwrap().header;
+    h.part1_begin_offset = 0x800;
+    h.part2_begin_offset = 0x810;
+    h.part3_begin_offset = 0x820;
+    h.information_without_manifest_section_size = 0x800;
+    bytes[0x800..0x810].copy_from_slice(&[1; 16]);
+    bytes[0x820..0x830].copy_from_slice(&[3; 16]);
+    RsbWriter::new(Cursor::new(&mut bytes))
+        .write_header(&h)
+        .unwrap();
+    let output = rebuild_rsb(
+        &bytes,
+        &replace_sample(vec![sample_file(
+            "DATA/BIGGER/NAME/THAN/THE/FIRST/DIRECTORY.BIN",
+            b"data",
+        )]),
+    )
+    .unwrap();
+    let h = Rsb::open(Cursor::new(&output)).unwrap().header;
+    let first = h.part1_begin_offset as usize;
+    assert!(first > 0x800);
+    assert_eq!(
+        h.information_without_manifest_section_size,
+        h.part1_begin_offset
+    );
+    assert_eq!(h.part2_begin_offset, h.part1_begin_offset + 16);
+    assert_eq!(h.part3_begin_offset, h.part1_begin_offset + 32);
+    assert_eq!(&output[first..first + 48], &bytes[0x800..0x830]);
+}
+
+#[test]
+fn a_dense_archive_reuses_tail_padding_and_keeps_extension_bytes() {
+    let mut source = sample_archive();
+    let mut header = Rsb::open(Cursor::new(&source)).unwrap().header;
+    let mut pos = 112usize;
+    let mut prefix = vec![0; PACKET_OFFSET as usize];
+    for (offset, len) in [
+        (
+            &mut header.resource_path_section_offset,
+            header.resource_path_section_size,
+        ),
+        (&mut header.rsg_list_begin_offset, header.rsg_list_length),
+        (&mut header.rsg_info_begin_offset, 204),
+        (&mut header.autopool_info_begin_offset, 152),
+    ] {
+        let src = *offset as usize;
+        prefix[pos..pos + len as usize].copy_from_slice(&source[src..src + len as usize]);
+        *offset = pos as u32;
+        pos += len as usize;
+    }
+    let record = header.rsg_info_begin_offset as usize;
+    prefix[record + 188] = 53;
+    RsbWriter::new(Cursor::new(&mut prefix))
+        .write_header(&header)
+        .unwrap();
+    source[..prefix.len()].copy_from_slice(&prefix);
+    let initial = source.clone();
+    for i in 1..=3 {
+        source = rebuild_rsb(
+            &source,
+            &RsbArchiveEdit {
+                added_packets: vec![RsgPacketAddition {
+                    name: format!("New_{i}"),
+                    version: 4,
+                    compression_flags: 2,
+                    group: None,
+                    files: vec![sample_file(&format!("Data/Added{i}.txt"), b"added")],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut bundle = Rsb::open(Cursor::new(&source)).unwrap();
+        assert_eq!(bundle.header.information_section_size, PACKET_OFFSET);
+        assert_eq!(bundle.header.rsg_number, 1 + i);
+        assert_eq!(
+            source[bundle.header.rsg_info_begin_offset as usize + 188],
+            53
+        );
+        let table = bundle.read_rsg_info().unwrap();
+        assert_eq!(
+            &source[PACKET_OFFSET as usize..initial.len()],
+            &initial[PACKET_OFFSET as usize..]
+        );
+        let mut data = Cursor::new(bundle.extract_packet(table.last().unwrap()).unwrap());
+        assert_eq!(unpack_rsg(&mut data).unwrap()[0].data, b"added");
+        assert!(
+            bundle
+                .read_file_list()
+                .unwrap()
+                .iter()
+                .any(|file| file.name_path == format!("DATA/ADDED{i}.TXT"))
+        );
+    }
+}
+
+#[test]
+fn invalid_or_overlapping_metadata_is_rejected_before_a_save() {
+    let source = sample_archive();
+    for (field, value) in [
+        (12, u32::MAX),
+        (44, 0x100),
+        (48, 179),
+        (76, 0x300),
+        (40, u32::MAX),
+    ] {
+        let mut bytes = source.clone();
+        bytes[field..field + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(
+            rebuild_rsb(&bytes, &RsbArchiveEdit::default()).is_err(),
+            "header word at {field}"
+        );
+    }
+}
+
+#[test]
+fn padding_before_the_first_packet_is_not_an_embedded_manifest() {
+    let mut bytes = sample_archive();
+    bytes[12..16].copy_from_slice(&0x800u32.to_le_bytes());
+    bytes[0x900..0x906].copy_from_slice(b"opaque");
+    let saved = rebuild_rsb(&bytes, &RsbArchiveEdit::default()).unwrap();
+    let h = Rsb::open(Cursor::new(&saved)).unwrap().header;
+    assert_eq!(
+        [
+            h.part1_begin_offset,
+            h.part2_begin_offset,
+            h.part3_begin_offset
+        ],
+        [0; 3]
+    );
+    assert_eq!(&saved[0x900..0x906], b"opaque");
+    assert_eq!(
+        &bytes[PACKET_OFFSET as usize..],
+        &saved[PACKET_OFFSET as usize..]
+    );
+}

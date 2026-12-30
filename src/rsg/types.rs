@@ -31,8 +31,13 @@ pub struct RsgHeader {
 }
 
 impl RsgHeader {
+    pub const SIZE: usize = 80;
+
     /// Reads and validates the fixed 80-byte RSG packet header.
     pub fn read_from(reader: &mut impl Read) -> Result<Self> {
+        let mut bytes = [0; Self::SIZE];
+        reader.read_exact(&mut bytes)?;
+        let mut reader = bytes.as_slice();
         let magic = reader.read_u32::<LE>()?;
         if magic != RSG_MAGIC {
             let found = magic.to_be_bytes();

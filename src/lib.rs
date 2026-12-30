@@ -13,7 +13,10 @@ pub mod rsg;
 pub mod schema;
 mod utils;
 
-pub use edit::{RsbArchiveEdit, RsgPacketAddition, RsgPacketEdit, RsgPacketGroup, rebuild_rsb};
+pub use edit::{
+    PackedRsgInfo, RsbArchiveEdit, RsbPacketSource, RsbPlanEdit, RsbSavePlan, RsgPacketAddition,
+    RsgPacketEdit, RsgPacketGroup, RsgPlanAddition, RsgPlanEdit, rebuild_rsb,
+};
 pub use error::{Result, RsbError};
 pub use io::reader::Rsb;
 pub use io::writer::RsbWriter;
@@ -32,8 +35,10 @@ pub use ptx::{
 };
 pub use rsg::{
     DEFAULT_ZLIB_LEVEL, Part0Info, Part1Extra, Part1Info, RSG_DATA_ALIGNMENT, RSG_FOURCC,
-    RSG_MAGIC, RsgHeader, RsgPayload, UnpackedFile, compress_rsg_zlib,
-    compress_rsg_zlib_with_level, compress_zlib, compress_zlib_with_level, decompress_zlib,
-    decompress_zlib_exact, is_zlib_stream, pack_rsg, unpack_rsg,
+    RSG_MAGIC, RsgDirectory, RsgEntry, RsgHeader, RsgPart, RsgPayload, RsgSection, UnpackedFile,
+    compress_rsg_zlib, compress_rsg_zlib_with_level, compress_zlib, compress_zlib_with_level,
+    decompress_zlib, decompress_zlib_exact, is_zlib_stream, pack_rsg, unpack_rsg, unpack_rsg_bytes,
 };
 pub use schema::types::*;
+
+pub use schema::names::{normalize_path, path_key, validate_dictionary_name, validate_packet_name};

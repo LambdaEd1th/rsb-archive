@@ -106,3 +106,120 @@ fn requires_texture_metadata_for_part_one_files() {
     let error = pack_rsg(&mut packed, &[file], 4, 0).unwrap_err();
     assert!(matches!(error, RsbError::MissingPart1Info(path) if path == "IMAGES/BROKEN.PTX"));
 }
+
+#[test]
+fn preserves_raw_data_starting_with_a_zlib_header_in_either_section() {
+    let mut files = sample_files();
+    files[0].data = rsb_archive::compress_zlib(b"hello").unwrap();
+    files[2].data[..2].copy_from_slice(&[0x78, 0x9c]);
+    for flags in 0..=3 {
+        let mut packet = Cursor::new(Vec::new());
+        pack_rsg(&mut packet, &files, 4, flags).unwrap();
+        packet.set_position(0);
+        let roundtrip = unpack_rsg(&mut packet).unwrap();
+        for item in &files {
+            assert_eq!(
+                roundtrip.iter().find(|x| x.path == item.path).unwrap().data,
+                item.data
+            );
+        }
+    }
+}
+
+#[test]
+fn refuses_lossy_dictionary_names_and_round_trips_prefix_paths() {
+    let mut files = sample_files();
+    for path in ["测试.txt", "測試.txt", "ONE\0TWO"] {
+        files[0].path = path.into();
+        assert!(pack_rsg(&mut Cursor::new(Vec::new()), &files, 4, 3).is_err());
+    }
+    let mut packed = Cursor::new(Vec::new());
+    let paths = [
+        "a", "aB", "aBC", "aBcD", "abX", "ac", "b", "bC", "bD", "é/Name", "é/Other",
+    ];
+    let files: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| UnpackedFile {
+            path: p.to_string(),
+            data: vec![i as u8],
+            is_part1: false,
+            part1_info: None,
+        })
+        .collect();
+    pack_rsg(&mut packed, &files, 3, 0).unwrap();
+    packed.set_position(0);
+    let result = unpack_rsg(&mut packed).unwrap();
+    for file in result {
+        assert_eq!(paths[usize::from(file.data[0])], file.path);
+    }
+}
+
+#[test]
+fn selected_reads_match_complete_packets_at_nonzero_offsets() {
+    use rsb_archive::{RsgDirectory, unpack_rsg_bytes};
+    let files = sample_files();
+    for version in [3, 4] {
+        for flags in 0..=3 {
+            let mut stream = Cursor::new(vec![0xab; 17]);
+            stream.set_position(17);
+            pack_rsg(&mut stream, &files, version, flags).unwrap();
+            let bytes = &stream.get_ref()[17..];
+            let size = bytes.len();
+            let (header, directory) = RsgDirectory::from_packet(bytes).unwrap();
+            assert_eq!(header.part0_offset % 4096, 0);
+            assert_eq!(header.part1_offset % 4096, 0);
+            let full = unpack_rsg_bytes(bytes).unwrap();
+            assert_eq!(full.len(), files.len());
+            for file in &full {
+                let alternate = file.path.to_ascii_lowercase().replace('/', "\\");
+                let entry = directory.find(&alternate).unwrap();
+                let compressed = flags & if file.is_part1 { 1 } else { 2 } != 0;
+                assert_eq!(
+                    entry.direct_range(&header, size).unwrap().is_none(),
+                    compressed
+                );
+                assert_eq!(
+                    entry.read_file(&mut stream, 17, size, &header).unwrap(),
+                    file.data
+                );
+                assert!(entry.read_file(&mut stream, 17, 80, &header).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn directory_rejects_ambiguous_names_and_invalid_spans() {
+    use rsb_archive::RsgDirectory;
+    let mut files = sample_files();
+    files[1].path = "data\\Config.rton".into();
+    let mut output = Cursor::new(Vec::new());
+    pack_rsg(&mut output, &files, 4, 3).unwrap();
+    let bytes = output.into_inner();
+    let (mut header, directory) = RsgDirectory::from_packet(&bytes).unwrap();
+    assert_eq!(directory.entries().len(), 3);
+    assert!(directory.find("data/config.rton").is_err());
+    assert!(directory.find("absent").is_err());
+    let table = &bytes[header.directory_range(bytes.len()).unwrap()];
+    assert!(RsgDirectory::parse(&header, &table[..table.len() - 1]).is_err());
+    header.part0_size = 0;
+    assert!(RsgDirectory::parse(&header, table).is_err());
+    header.file_list_offset = u32::MAX;
+    assert!(header.directory_range(bytes.len()).is_err());
+}
+
+#[test]
+fn legacy_short_sections_require_exact_inflation() {
+    let mut files = sample_files();
+    files[0].data = vec![1; 16384];
+    let mut output = Cursor::new(Vec::new());
+    pack_rsg(&mut output, &files, 4, 2).unwrap();
+    let mut bytes = output.into_inner();
+    bytes[16..20].copy_from_slice(&0u32.to_le_bytes());
+    let restored = rsb_archive::unpack_rsg_bytes(&bytes).unwrap();
+    assert_eq!(restored[0].data, files[0].data);
+    let header = RsgHeader::read_from(&mut bytes.as_slice()).unwrap();
+    bytes[header.part0_offset as usize] = 0;
+    assert!(rsb_archive::unpack_rsg_bytes(&bytes).is_err());
+}

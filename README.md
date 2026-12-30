@@ -166,7 +166,7 @@ fn main() -> rsb_archive::Result<()> {
 }
 ```
 
-The `flags` argument selects which RSG data sections use zlib:
+The compression flags select the RSG sections stored as zlib streams.
 
 | Flag | Part 0 | Part 1 |
 | --- | --- | --- |
@@ -174,6 +174,37 @@ The `flags` argument selects which RSG data sections use zlib:
 | `1` | raw | zlib |
 | `2` | zlib | raw |
 | `3` | zlib | zlib |
+
+## Read a single RSG entry
+
+Use `RsgDirectory::from_packet` for an in-memory packet. For a file or
+a browser Blob, read the header and fetch only its directory.
+
+```rust,no_run
+use rsb_archive::{RsgDirectory, RsgHeader};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+fn main() -> rsb_archive::Result<()> {
+    let mut file = File::open("data.rsg")?;
+    let size = file.metadata()?.len() as usize;
+    let header = RsgHeader::read_from(&mut file)?;
+    let range = header.directory_range(size)?;
+    file.seek(SeekFrom::Start(range.start as u64))?;
+    let mut table = vec![0; range.len()];
+    file.read_exact(&mut table)?;
+    let directory = RsgDirectory::parse(&header, &table)?;
+    let entry = directory.find("DATA/CONFIG.RTON")?;
+    let bytes = entry.read_file(&mut file, 0, size, &header)?;
+    assert_eq!(bytes.len(), entry.size as usize);
+    Ok(())
+}
+```
+
+For an embedded packet, add its base offset to the directory seek and pass
+that base to `read_file`. Flat files use a direct range. For repeated reads
+in a compressed partition, decode it once with `RsgSection::decode` and
+use `RsgEntry::bytes` for each file.
 
 ## Edit an existing RSB
 
@@ -230,7 +261,22 @@ reindexes the remaining packet, texture, resource, autopool, and composite
 records. A custom `ptx_infos` table is only required when the same rebuild also
 adds textures or otherwise changes retained packet texture counts.
 
-The crate also exposes the same compression independently:
+### Plan a streaming save
+
+Call `RsbHeader::metadata_length` to validate the source prefix. Use
+`RsbArchiveEdit::prepare` to encode edits once, or describe existing
+packed bytes with `PackedRsgInfo::from_packet`. A `RsgPlanEdit` with
+`payload: None` changes only the packet name. Pass the metadata prefix,
+source length and edits to `RsbSavePlan::build`. Write the plan to a
+separate destination using `write_to`. A browser can assemble the same
+ranges and packed slots as Blob slices, including each part's `padding()`.
+
+Validate names before editing. The dictionary stores one byte per
+character and reserves zero as its terminator. `validate_dictionary_name`
+rejects characters outside that range. `validate_packet_name` also checks
+the derived AutoPool and optional simple group names.
+
+## Compression helpers
 
 ```rust
 use rsb_archive::{

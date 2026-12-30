@@ -17,10 +17,10 @@ fn real_sample_path() -> Option<PathBuf> {
     sample.exists().then_some(sample)
 }
 
-fn zombie_sample_path() -> Option<PathBuf> {
-    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../pvz2-toolkit/test_data/zombie1.rsb");
-    sample.exists().then_some(sample)
+fn texture_sample_path() -> Option<PathBuf> {
+    env::var_os("RSB_ARCHIVE_TEXTURE_SAMPLE")
+        .map(PathBuf::from)
+        .or_else(real_sample_path)
 }
 
 #[test]
@@ -170,10 +170,10 @@ fn structurally_replaces_a_part0_packet_in_a_real_archive() -> Result<(), Box<dy
 }
 
 #[test]
-fn removes_a_texture_packet_and_reopens_the_real_zombie_archive()
+fn removes_a_texture_packet_and_reopens_the_real_texture_archive()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = zombie_sample_path() else {
-        eprintln!("skipping real texture RSG removal test; zombie1.rsb is unavailable");
+    let Some(path) = texture_sample_path() else {
+        eprintln!("skipping real texture RSG removal test; set RSB_ARCHIVE_TEXTURE_SAMPLE");
         return Ok(());
     };
     let source = std::fs::read(&path)?;
@@ -187,7 +187,7 @@ fn removes_a_texture_packet_and_reopens_the_real_zombie_archive()
         .filter(|(_, info)| info.ptx_number > 0)
         .min_by_key(|(_, info)| info.rsg_length)
         .map(|(index, info)| (index, info.clone()))
-        .ok_or("zombie1.rsb contains no texture packet")?;
+        .ok_or("sample contains no texture packet")?;
 
     let texture_start = usize::try_from(removed_info.ptx_before_number)?;
     let texture_end = texture_start
@@ -279,9 +279,9 @@ fn removes_a_texture_packet_and_reopens_the_real_zombie_archive()
 }
 
 #[test]
-fn adds_a_texture_and_reopens_the_real_zombie_archive() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = zombie_sample_path() else {
-        eprintln!("skipping real texture edit test; zombie1.rsb is unavailable");
+fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(path) = texture_sample_path() else {
+        eprintln!("skipping real texture edit test; set RSB_ARCHIVE_TEXTURE_SAMPLE");
         return Ok(());
     };
     let source = std::fs::read(&path)?;
@@ -300,7 +300,7 @@ fn adds_a_texture_and_reopens_the_real_zombie_archive() -> Result<(), Box<dyn st
             Some((index, info.clone(), header, files, template_index))
         })
         .min_by_key(|(_, info, _, _, _)| info.rsg_length)
-        .ok_or("zombie1.rsb contains no editable texture packet")?;
+        .ok_or("sample contains no editable texture packet")?;
 
     let mut added = files[template_index].clone();
     let template = added

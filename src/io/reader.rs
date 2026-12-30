@@ -1,19 +1,16 @@
 use crate::error::{Result, RsbError};
 use crate::schema::file_list::read_file_list;
 use crate::schema::types::{
-    AutoPoolInfo, CompositeInfo, CompositePacketInfo, DescriptionGroup, DescriptionResources,
-    DescriptionSubGroup, FileListInfo, PropertiesPtxInfo, RSB_MAGIC, ResourcesDescription,
-    RsbHeader, RsbPtxInfo, RsgInfo,
+    DescriptionGroup, DescriptionResources, DescriptionSubGroup, FileListInfo, PropertiesPtxInfo,
+    RSB_MAGIC, ResourcesDescription, RsbHeader, RsgInfo,
 };
-use crate::utils::{BinReadExt, read_string_at};
+use crate::utils::read_string_at;
 use byteorder::{LE, ReadBytesExt};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
-// Payloads for RSB lists handled in utils or custom structs
-
 pub struct Rsb<R> {
-    reader: R,
+    pub(super) reader: R,
     pub header: RsbHeader,
 }
 
@@ -86,188 +83,6 @@ impl<R: Read + Seek> Rsb<R> {
             .collect())
     }
 
-    pub fn read_rsg_info(&mut self) -> Result<Vec<RsgInfo>> {
-        let mut infos = Vec::new();
-        self.reader
-            .seek(SeekFrom::Start(self.header.rsg_info_begin_offset as u64))?;
-
-        for _ in 0..self.header.rsg_number {
-            let start = self.reader.stream_position()?;
-
-            // Read name (128 bytes fixed string)
-            let mut name_buf = [0u8; 128];
-            self.reader.read_exact(&mut name_buf)?;
-            let name = String::from_utf8_lossy(&name_buf)
-                .trim_matches('\0')
-                .to_string();
-
-            // Offset logic from C#
-            // C# Reader jumps to start + 128
-            let rsg_offset = self.reader.read_u32::<LE>()?;
-            let rsg_length = self.reader.read_u32::<LE>()?;
-            let pool_index = self.reader.read_i32::<LE>()?;
-
-            // PacketHeadInfo (32 bytes? offset 140?)
-            // C# Loosely constraints reader reads from 140
-            // Here we assume standard layout
-            let mut packet_head_info = vec![0u8; 32];
-            // self.reader.seek(SeekFrom::Start(start + 140))?; // If needed
-            // But let's follow sequential if possible.
-            // 128 + 4 + 4 + 4 = 140. Correct.
-            self.reader.read_exact(&mut packet_head_info)?;
-
-            // ptxNumber at offset - 8?
-            // "ptxNumber = RSBFile.readInt32LE(startOffset + rsbHeadInfo.rsgInfo_EachLength - 8);"
-            self.reader.seek(SeekFrom::Start(
-                start + self.header.rsg_info_each_length as u64 - 8,
-            ))?;
-            let ptx_number = self.reader.read_u32::<LE>()?;
-            let ptx_before_number = self.reader.read_u32::<LE>()?;
-
-            infos.push(RsgInfo {
-                name,
-                rsg_offset,
-                rsg_length,
-                pool_index,
-                ptx_number,
-                ptx_before_number,
-                packet_head_info: Some(packet_head_info),
-            });
-
-            self.reader.seek(SeekFrom::Start(
-                start + self.header.rsg_info_each_length as u64,
-            ))?;
-        }
-
-        Ok(infos)
-    }
-
-    // Extraction helper
-    pub fn read_composite_info(&mut self) -> Result<Vec<CompositeInfo>> {
-        let mut infos = Vec::new();
-        self.reader.seek(SeekFrom::Start(
-            self.header.composite_info_begin_offset as u64,
-        ))?;
-
-        for _ in 0..self.header.composite_number {
-            let start = self.reader.stream_position()?;
-
-            // Read name (String by empty)
-            // Implementation detail: C# `readStringByEmpty` reads until \0.
-            // But here the struct likely reserves 128 bytes or similar?
-            // "var compositeName = RSBFile.readStringByEmpty();"
-            // No, readStringByEmpty reads char by char.
-            // Let's implement helper or read byte by byte.
-            let composite_name = self.reader.read_null_term_string()?;
-
-            // Packet number is at end of struct: start + each_length - 4
-            self.reader.seek(SeekFrom::Start(
-                start + self.header.composite_info_each_length as u64 - 4,
-            ))?;
-            let packet_number = self.reader.read_u32::<LE>()?;
-
-            // Packet info starts at start + 128
-            self.reader.seek(SeekFrom::Start(start + 128))?;
-            let mut packet_info = Vec::new();
-            for _ in 0..packet_number {
-                let packet_index = self.reader.read_i32::<LE>()?;
-                let cat_id = self.reader.read_i32::<LE>()?.to_string();
-                let mut cat_str_buf = [0u8; 4];
-                self.reader.read_exact(&mut cat_str_buf)?;
-                let cat_str = String::from_utf8_lossy(&cat_str_buf)
-                    .trim_matches('\0')
-                    .to_string();
-                // Check if we need to skip bytes? C# says: `RSBFile.readBytes(4);` (padding?)
-                self.reader.read_u32::<LE>()?; // Skip 4
-
-                packet_info.push(CompositePacketInfo {
-                    packet_index,
-                    category: [cat_id, cat_str],
-                });
-            }
-
-            let name = composite_name.replace("_CompositeShell", "");
-            let is_composite = !composite_name.ends_with("_CompositeShell");
-
-            infos.push(CompositeInfo {
-                name,
-                is_composite,
-                packet_number,
-                packet_info,
-            });
-
-            self.reader.seek(SeekFrom::Start(
-                start + self.header.composite_info_each_length as u64,
-            ))?;
-        }
-        Ok(infos)
-    }
-
-    pub fn read_autopool_info(&mut self) -> Result<Vec<AutoPoolInfo>> {
-        let mut infos = Vec::new();
-        self.reader.seek(SeekFrom::Start(
-            self.header.autopool_info_begin_offset as u64,
-        ))?;
-
-        for _ in 0..self.header.autopool_number {
-            let start = self.reader.stream_position()?;
-            let name = self.reader.read_null_term_string()?;
-
-            self.reader.seek(SeekFrom::Start(start + 128))?;
-            let part0_size = self.reader.read_u32::<LE>()?;
-            let part1_size = self.reader.read_u32::<LE>()?;
-
-            infos.push(AutoPoolInfo {
-                name,
-                part0_size,
-                part1_size,
-            });
-
-            self.reader.seek(SeekFrom::Start(
-                start + self.header.autopool_info_each_length as u64,
-            ))?;
-        }
-        Ok(infos)
-    }
-
-    pub fn read_ptx_info(&mut self) -> Result<Vec<RsbPtxInfo>> {
-        let mut infos = Vec::new();
-        self.reader
-            .seek(SeekFrom::Start(self.header.ptx_info_begin_offset as u64))?;
-
-        let each_len = self.header.ptx_info_each_length;
-
-        for i in 0..self.header.ptx_number {
-            let width = self.reader.read_i32::<LE>()?;
-            let height = self.reader.read_i32::<LE>()?;
-            let pitch = self.reader.read_i32::<LE>()?;
-            let format = self.reader.read_i32::<LE>()?;
-
-            let mut alpha_size = None;
-            let mut alpha_format = None;
-
-            if each_len >= 0x14 {
-                let size = self.reader.read_i32::<LE>()?;
-                alpha_size = Some(size);
-                if each_len == 0x18 {
-                    alpha_format = Some(self.reader.read_i32::<LE>()?);
-                }
-            }
-
-            infos.push(RsbPtxInfo {
-                ptx_index: i as i32,
-                width,
-                height,
-                pitch,
-                format,
-                alpha_size,
-                alpha_format,
-            });
-        }
-        Ok(infos)
-    }
-
-    // Extraction helper (moved down to keep order clean)
     pub fn read_resources_description(
         &mut self,
         _out_folder: &str,
@@ -387,7 +202,18 @@ impl<R: Read + Seek> Rsb<R> {
                             let props_num = self.reader.read_u32::<LE>()?;
 
                             let mut ptx_info = None;
-                            if ptx_end != 0 && ptx_begin != 0 {
+                            // Older writers emitted [position, position) for an absent PTX block.
+                            if ptx_end != ptx_begin {
+                                let begin = part2_offset + u64::from(ptx_begin);
+                                let end = part2_offset + u64::from(ptx_end);
+                                if begin != self.reader.stream_position()?
+                                    || end < begin + 24
+                                    || end > part3_offset
+                                {
+                                    return Err(RsbError::Other(
+                                        "invalid resource texture interval".into(),
+                                    ));
+                                }
                                 let imagetype = self.reader.read_u16::<LE>()?.to_string();
                                 let aflags = self.reader.read_u16::<LE>()?.to_string();
                                 let x = self.reader.read_u16::<LE>()?.to_string();
@@ -404,6 +230,7 @@ impl<R: Read + Seek> Rsb<R> {
                                     part3_offset + parent_offset_rel as u64,
                                 )?;
 
+                                self.reader.seek(SeekFrom::Start(end))?;
                                 ptx_info = Some(PropertiesPtxInfo {
                                     imagetype,
                                     aflags,

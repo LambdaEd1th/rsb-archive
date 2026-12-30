@@ -78,7 +78,8 @@ pub struct RsgInfo {
     pub pool_index: i32,
     pub ptx_number: u32,
     pub ptx_before_number: u32,
-    pub packet_head_info: Option<Vec<u8>>, // 32 bytes usually
+    /// Mirrored packet fields, normally 36 bytes in a 204-byte record.
+    pub packet_head_info: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +99,7 @@ pub struct CompositePacketInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoPoolInfo {
     pub name: String,
+    /// Pool allocation through the end of Part 0, including its starting offset.
     pub part0_size: u32,
     pub part1_size: u32,
 }
@@ -215,4 +217,14 @@ pub struct ManifestPtxProperty {
     /// PvZ2 China texture `scale` compatibility field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alpha_format: Option<i32>,
+}
+
+impl CompositeInfo {
+    pub(crate) fn storage_name(&self) -> String {
+        if self.is_composite {
+            self.name.clone()
+        } else {
+            format!("{}_CompositeShell", self.name)
+        }
+    }
 }
