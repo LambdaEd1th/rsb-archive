@@ -32,6 +32,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
+                default_queue: Default::default(),
             })
             .await
         else {
@@ -330,6 +331,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
+                default_queue: Default::default(),
             })
             .await
         {
@@ -388,6 +390,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
+                    default_queue: Default::default(),
                 })
                 .await
         {

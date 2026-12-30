@@ -40,8 +40,8 @@ Neither codec requires a C compiler, including on `wasm32-unknown-unknown`.
 
 ### Optional WGPU acceleration
 
-UI applications can enable the optional GPU backend without depending on a
-separate renderer crate:
+Enable `gpu` to use the PTX codec and preview renderer with a WGPU 31
+device and queue. Use the same WGPU major version in the calling application.
 
 ```toml
 [dependencies]
