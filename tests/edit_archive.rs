@@ -30,10 +30,11 @@ fn sample_texture(path: &str, id: u32, width: u32, height: u32) -> UnpackedFile 
 }
 
 fn sample_archive() -> Vec<u8> {
-    let files = vec![
-        sample_file("DATA/OLD.RTON", b"old"),
-        sample_file("DATA/REMOVE.TXT", b"remove"),
-    ];
+    sample_archive_with_paths("DATA/OLD.RTON", "DATA/REMOVE.TXT")
+}
+
+fn sample_archive_with_paths(old: &str, remove: &str) -> Vec<u8> {
+    let files = vec![sample_file(old, b"old"), sample_file(remove, b"remove")];
     let mut packet = Cursor::new(Vec::new());
     pack_rsg(&mut packet, &files, 4, 3).unwrap();
     let mut packet = packet.into_inner();
@@ -83,11 +84,11 @@ fn sample_archive() -> Vec<u8> {
     let (file_list_offset, file_list_length) = RsbWriter::new(&mut output)
         .write_file_list(&[
             FileListInfo {
-                name_path: "DATA/OLD.RTON".into(),
+                name_path: old.into(),
                 pool_index: 0,
             },
             FileListInfo {
-                name_path: "DATA/REMOVE.TXT".into(),
+                name_path: remove.into(),
                 pool_index: 0,
             },
         ])
@@ -908,4 +909,136 @@ fn rebuilds_china_packets_and_keeps_the_raw_manifest_after_removing_textures() {
     let files = unpack_rsg_bytes_with_profile(&raw, profile).unwrap();
     assert_eq!(files[0].data, data);
     assert_eq!(files[1].data, b"changed");
+}
+
+// Traverse the encoded trie exactly as a client query does. A permissive
+// path_key() lookup after materialization would mask wrong disk spellings.
+fn lookup(table: &[u8], query: &str) -> Option<usize> {
+    let mut word = 0;
+    for byte in query
+        .replace('/', "\\")
+        .to_ascii_uppercase()
+        .bytes()
+        .chain([0])
+    {
+        loop {
+            let node = u32::from_le_bytes(table.get(word * 4..word * 4 + 4)?.try_into().ok()?);
+            if byte == node as u8 {
+                word += 1;
+                break;
+            }
+            let next = (node >> 8) as usize;
+            if byte < node as u8 || next <= word {
+                return None;
+            }
+            word = next;
+        }
+    }
+    Some(word * 4)
+}
+
+#[test]
+fn rebuild_encodes_the_same_client_keys_in_the_bundle_and_packet() {
+    use rsb_archive::{RsgDirectory, RsgProfile, rebuild_rsb_with_profile};
+    let bytes = sample_archive_with_paths(r"DATA\OLD.RTON", r"DATA\REMOVE.TXT");
+    let mut change = RsbArchiveEdit {
+        packets: vec![RsgPacketEdit {
+            packet_index: 0,
+            original_paths: vec!["DATA/OLD.RTON".into(), "DATA/REMOVE.TXT".into()],
+            name: "Sample_Common".into(),
+            version: 4,
+            compression_flags: 2,
+            files: vec![
+                sample_file("data/Old.rton", b"old"),
+                sample_file("Images/LfProbe.txt", b"added"),
+            ],
+        }],
+        ..Default::default()
+    };
+    for profile in [RsgProfile::Standard, RsgProfile::China] {
+        let next = rebuild_rsb_with_profile(&bytes, &change, profile).unwrap();
+        let mut archive = Rsb::open(Cursor::new(&next)).unwrap();
+        let h = &archive.header;
+        let outer = &next[h.resource_path_section_offset as usize..]
+            [..h.resource_path_section_size as usize];
+        let info = archive.read_rsg_info().unwrap().remove(0);
+        let packet = archive.extract_packet(&info).unwrap();
+        let (h, dir) = RsgDirectory::from_packet(&packet).unwrap();
+        let inner = &packet[h.directory_range(packet.len()).unwrap()];
+        for name in ["images/lfprobe.txt", "data/old.rton"] {
+            assert_eq!(
+                dir.find(name).unwrap().path,
+                name.replace('/', "\\").to_ascii_uppercase()
+            );
+            assert!(lookup(outer, name).is_some());
+            assert!(lookup(inner, name).is_some());
+        }
+    }
+    change.packets[0]
+        .files
+        .push(sample_file(r"IMAGES\LFPROBE.TXT", b"collision"));
+    assert!(rebuild_rsb(&bytes, &change).is_err());
+}
+
+#[test]
+fn derives_pitch_when_adding_a_compressed_texture_and_checks_later_table_edits() {
+    let source = sample_archive();
+    let mut texture = sample_texture("A.PTX", 0, 64, 64);
+    texture.data = vec![0; 13 * 13 * 16];
+    let mut edit = RsbArchiveEdit {
+        added_packets: vec![RsgPacketAddition {
+            name: "Atlas".into(),
+            version: 4,
+            compression_flags: 1,
+            files: vec![texture],
+            group: None,
+        }],
+        ptx_infos: Some(vec![RsbPtxInfo {
+            width: 64,
+            height: 64,
+            format: 161,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    let bytes = rebuild_rsb(&source, &edit).unwrap();
+    let mut archive = Rsb::open(Cursor::new(&bytes)).unwrap();
+    assert_eq!(archive.read_ptx_info().unwrap()[0].pitch, 208);
+    edit.added_packets.clear();
+    edit.ptx_infos.as_mut().unwrap()[0].pitch = 64;
+    assert!(
+        rebuild_rsb(&bytes, &edit)
+            .unwrap_err()
+            .to_string()
+            .contains("pitch")
+    );
+}
+
+#[test]
+fn moving_a_file_between_packets_retains_its_mixed_case_disk_key() {
+    let name = r"Data\Old.rton";
+    let original = sample_archive_with_paths(name, "Data/remove.txt");
+    let rebuilt = rebuild_rsb(
+        &original,
+        &RsbArchiveEdit {
+            removed_packets: vec![0],
+            added_packets: vec![RsgPacketAddition {
+                name: "NewPacket".into(),
+                version: 4,
+                compression_flags: 3,
+                files: vec![sample_file("data/old.RTON", b"moved")],
+                group: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut bundle = Rsb::open(Cursor::new(&rebuilt)).unwrap();
+    let info = bundle.read_rsg_info().unwrap().remove(0);
+    let outer = bundle.read_file_list().unwrap();
+    assert_eq!(outer.len(), 1);
+    assert_eq!(outer[0].name_path, name);
+    let packet = bundle.extract_packet(&info).unwrap();
+    let (_, directory) = rsb_archive::RsgDirectory::from_packet(&packet).unwrap();
+    assert_eq!(directory.entries()[0].path, name);
 }

@@ -1,5 +1,5 @@
 //! Map original packet, pool and texture indices once for all output tables.
-use super::{PackedRsgInfo, RsbPlanEdit, validate::Changes};
+use super::{PackedRsgInfo, RsbPlanEdit, keys::KeyStyle, validate::Changes};
 use crate::{FileListInfo, Result, RsbError, RsbPtxInfo, RsgInfo, normalize_path, path_key};
 use std::collections::{HashMap, HashSet};
 
@@ -125,6 +125,26 @@ impl<'a> Index<'a> {
                 result.len()
             )));
         }
+        if edit.ptx_infos.is_some() {
+            for row in &self.rows {
+                let old = row.old.map(|index| &infos[index]);
+                for id in 0..row.info.ptx_number {
+                    let index = row
+                        .info
+                        .ptx_before_number
+                        .checked_add(id)
+                        .ok_or_else(|| RsbError::Other("PTX range overflow".into()))?
+                        as usize;
+                    let item = result.get_mut(index).ok_or_else(|| {
+                        RsbError::Other(format!("invalid PTX range in {}", row.info.name))
+                    })?;
+                    let prior = old.filter(|info| id < info.ptx_number).and_then(|info| {
+                        original.get(info.ptx_before_number.checked_add(id)? as usize)
+                    });
+                    normalize_pitch(item, prior, index)?;
+                }
+            }
+        }
         for (i, item) in result.iter_mut().enumerate() {
             item.ptx_index = i as i32;
         }
@@ -181,17 +201,17 @@ impl<'a> Index<'a> {
             } else {
                 Some(pool)
             };
-            let Some(target) = updated else {
+            // A resource can move to another packet or replace a removed
+            // packet's entry. Reuse its original bytes just like the RSG writer.
+            let target = if updated.is_none() || owned.contains(&(pool, key.clone())) {
+                new.remove(&key).map(|(pool, _)| pool)
+            } else {
+                updated
+            };
+            let Some(target) = target else {
                 modified = true;
                 continue;
             };
-            if owned.contains(&(pool, key.clone())) {
-                if !new.get(&key).is_some_and(|(next, _)| *next == target) {
-                    modified = true;
-                    continue;
-                }
-                new.remove(&key);
-            }
             if !keys.insert(key) {
                 return Err(collision(&item.name_path));
             }
@@ -221,37 +241,6 @@ fn collision(path: &str) -> RsbError {
     ))
 }
 
-struct KeyStyle {
-    uppercase: bool,
-    backslash: bool,
-}
-
-impl KeyStyle {
-    fn detect(items: &[FileListInfo]) -> Self {
-        let uppercase = !items.is_empty()
-            && items
-                .iter()
-                .all(|e| !e.name_path.bytes().any(|b| b.is_ascii_lowercase()));
-        let backslash = items.iter().any(|e| e.name_path.contains('\\'))
-            && !items.iter().any(|e| e.name_path.contains('/'));
-        Self {
-            uppercase,
-            backslash,
-        }
-    }
-    fn encode(&self, name: &str) -> String {
-        let mut path = if self.backslash {
-            name.replace('/', "\\")
-        } else {
-            name.to_owned()
-        };
-        if self.uppercase {
-            path.make_ascii_uppercase();
-        }
-        path
-    }
-}
-
 /// Preserve lookup names independently of mixed-case fixed-length display names.
 pub(super) fn lookup_keys(
     original: Vec<FileListInfo>,
@@ -271,4 +260,30 @@ pub(super) fn lookup_keys(
             pool_index,
         })
         .collect()
+}
+
+// Reindexing an untouched record must not reinterpret a platform-specific pitch.
+fn normalize_pitch(item: &mut RsbPtxInfo, prior: Option<&RsbPtxInfo>, index: usize) -> Result<()> {
+    if prior.is_some_and(|old| {
+        old.width == item.width
+            && old.height == item.height
+            && old.pitch == item.pitch
+            && old.format == item.format
+            && old.alpha_size == item.alpha_size
+            && old.alpha_format == item.alpha_format
+    }) {
+        return Ok(());
+    }
+    let Ok(format) = crate::resolve_rsb_format(
+        item.format.into(),
+        item.alpha_size.and_then(|n| u32::try_from(n).ok()),
+        item.alpha_format,
+    ) else {
+        // Unknown platform formats can still be copied as opaque bytes.
+        return Ok(());
+    };
+    item.pitch = format
+        .rsb_pitch(u32::try_from(item.width).unwrap_or_default(), item.pitch)
+        .map_err(|error| RsbError::Other(format!("PTX {index}: {error}")))?;
+    Ok(())
 }

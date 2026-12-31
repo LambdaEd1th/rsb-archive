@@ -14,6 +14,12 @@ pub enum PtxError {
     EmptyTexture,
     #[error("texture dimensions overflow addressable memory")]
     DimensionsOverflow,
+    #[error("invalid RSB pitch {pitch} for {format:?}, expected {expected}")]
+    InvalidRsbPitch {
+        format: PtxFormat,
+        pitch: i32,
+        expected: i32,
+    },
     #[error("invalid row pitch {pitch}: at least {minimum} bytes are required")]
     InvalidRowPitch { pitch: u32, minimum: u32 },
     #[error("invalid {format:?} payload size: expected {expected} bytes, found {actual}")]

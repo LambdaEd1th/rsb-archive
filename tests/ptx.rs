@@ -201,3 +201,31 @@ fn rgba8_etc1_palette_entry_matches_ptx_encoder_dispatch() {
     let dispatched_decoded = PtxDecoder::decode_with_descriptor(&canonical, descriptor).unwrap();
     assert_eq!(decoded, dispatched_decoded);
 }
+
+#[test]
+fn resolves_rsb_pitch_after_resolving_platform_aliases() {
+    for (code, expected) in [
+        (160, 256),
+        (161, 208),
+        (162, 176),
+        (163, 128),
+        (30, 32),
+        (148, 256),
+        (0, 256),
+    ] {
+        let format = PtxFormat::from(code);
+        assert_eq!(format.rsb_pitch(64, 0).unwrap(), expected);
+        assert_eq!(format.rsb_pitch(64, expected).unwrap(), expected);
+    }
+    let palette = resolve_rsb_format(30.into(), Some(1), None).unwrap();
+    assert_eq!(palette.rsb_pitch(64, 0).unwrap(), 0);
+    assert_eq!(palette.rsb_pitch(64, 17).unwrap(), 17);
+    assert!(PtxFormat::from(161).rsb_pitch(64, 192).is_err());
+    assert!(PtxFormat::from(30).rsb_pitch(64, 256).is_err());
+    assert!(PtxFormat::Rgba8888.rsb_pitch(64, 255).is_err());
+    assert_eq!(PtxFormat::Rgba8888.rsb_pitch(64, 272).unwrap(), 272);
+    assert!(PtxFormat::Rgba8888.rsb_pitch(u32::MAX, 0).is_err());
+    assert!(PtxFormat::from(161).rsb_pitch(u32::MAX, 0).is_err());
+    assert!(PtxFormat::from(161).rsb_pitch(0, 0).is_err());
+    assert!(PtxFormat::from(161).rsb_pitch(64, -1).is_err());
+}

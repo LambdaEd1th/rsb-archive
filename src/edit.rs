@@ -1,12 +1,14 @@
 //! Payload-independent save planning and convenience rebuilding.
 mod index;
+mod keys;
+pub use keys::RsbResourceKeys;
 mod layout;
 mod metadata;
 mod plan;
 mod validate;
 
 use crate::{
-    Result, Rsb, RsbError, RsbPtxInfo, RsgHeader, RsgProfile, UnpackedFile, pack_rsg_with_profile,
+    Result, Rsb, RsbError, RsbPtxInfo, RsgHeader, RsgProfile, UnpackedFile, rsg::pack::pack_indexed,
 };
 pub use plan::{RsbPacketSource, RsbSavePlan};
 use serde::{Deserialize, Serialize};
@@ -107,9 +109,10 @@ impl PackedRsgInfo {
         version: u32,
         flags: u32,
         profile: RsgProfile,
+        keys: Option<&RsbResourceKeys<'_>>,
     ) -> Result<Self> {
         let mut writer = Cursor::new(Vec::new());
-        pack_rsg_with_profile(&mut writer, files, version, flags, profile)?;
+        pack_indexed(&mut writer, files, version, flags, profile, keys)?;
         let packet = writer.into_inner();
         let mut info = Self::from_packet(buffers.len(), &packet)?;
         info.header.profile = profile;
@@ -152,6 +155,15 @@ impl RsbArchiveEdit {
 
     /// Prepare replacements and additions with the same storage rules.
     pub fn prepare_with_profile(&self, profile: RsgProfile) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
+        self.prepare_indexed(profile, None)
+    }
+
+    /// Encode replacements with the enclosing RSB's path convention.
+    pub fn prepare_indexed(
+        &self,
+        profile: RsgProfile,
+        keys: Option<&RsbResourceKeys<'_>>,
+    ) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
         let mut buffers = Vec::new();
         let mut edit = RsbPlanEdit {
             removed_packets: self.removed_packets.clone(),
@@ -169,6 +181,7 @@ impl RsbArchiveEdit {
                     packet.version,
                     packet.compression_flags,
                     profile,
+                    keys,
                 )?),
             });
         }
@@ -182,6 +195,7 @@ impl RsbArchiveEdit {
                     packet.version,
                     packet.compression_flags,
                     profile,
+                    keys,
                 )?,
             });
         }
@@ -223,7 +237,12 @@ fn rebuild(source: &[u8], edit: &RsbArchiveEdit, profile: Option<RsgProfile>) ->
         Some(profile) => profile,
         None => archive.rsg_profile(&infos)?,
     };
-    let (edit, buffers) = edit.prepare_with_profile(profile)?;
+    let paths = if edit.packets.is_empty() && edit.added_packets.is_empty() {
+        Vec::new()
+    } else {
+        archive.read_file_list()?
+    };
+    let (edit, buffers) = edit.prepare_indexed(profile, Some(&RsbResourceKeys::new(&paths)))?;
     let plan = RsbSavePlan::from_index(
         source[..end as usize].to_vec(),
         source.len() as u64,

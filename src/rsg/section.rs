@@ -12,6 +12,14 @@ pub enum RsgPart {
     Texture,
 }
 
+impl RsgPart {
+    /// A compressed general partition includes a padded zlib stream even
+    /// when empty. Empty texture and raw partitions occupy no storage.
+    pub fn has_storage(self, codec: RsgCodec, decoded_len: usize) -> bool {
+        decoded_len != 0 || (self == Self::General && codec == RsgCodec::Zlib)
+    }
+}
+
 /// The storage span and decoded length of one RSG partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsgSection {
@@ -52,7 +60,7 @@ pub(super) fn checked_range(offset: u32, length: u32, limit: usize) -> Result<Ra
 
 impl RsgSection {
     pub fn stored_range(self, packet_size: usize) -> Result<Range<usize>> {
-        if self.size == 0 {
+        if self.stored_size == 0 && self.size == 0 {
             return Ok(0..0);
         }
         checked_range(self.offset, self.stored_size, packet_size)

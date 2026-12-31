@@ -1,7 +1,7 @@
 use super::{RsgCodec, RsgPart, RsgProfile};
 use crate::error::{Result, RsbError};
 use crate::rsg::types::{Part0Info, Part1Info, RSG_MAGIC, RsgPayload, UnpackedFile};
-use crate::rsg::zlib::{DEFAULT_ZLIB_LEVEL, RSG_DATA_ALIGNMENT, padding_for_data_len};
+use crate::rsg::zlib::{RSG_DATA_ALIGNMENT, RSG_ZLIB_LEVEL, padding_for_data_len};
 use crate::schema::file_list::write_entries;
 use byteorder::{LE, WriteBytesExt};
 use flate2::{Compression, write::ZlibEncoder};
@@ -22,8 +22,8 @@ fn position(writer: &mut impl Seek, base: u64) -> Result<u32> {
         .ok_or_else(too_large)
 }
 
-fn write_files(writer: &mut impl Write, files: &[UnpackedFile], textures: bool) -> Result<()> {
-    for file in files.iter().filter(|file| file.is_part1 == textures) {
+fn write_files(writer: &mut impl Write, files: &[(usize, &UnpackedFile)]) -> Result<()> {
+    for &(_, file) in files {
         writer.write_all(&file.data)?;
         writer.write_all(&ZEROS[..padding_for_data_len(file.data.len())?])?;
     }
@@ -34,30 +34,30 @@ fn write_files(writer: &mut impl Write, files: &[UnpackedFile], textures: bool) 
 /// input to reproduce the game's frame layout.
 fn write_partition(
     writer: &mut (impl Write + Seek),
-    files: &[UnpackedFile],
-    textures: bool,
+    files: &[(usize, &UnpackedFile)],
+    part: RsgPart,
     codec: RsgCodec,
     size: u32,
 ) -> Result<u32> {
-    if size == 0 {
+    if !part.has_storage(codec, size as usize) {
         return Ok(0);
     }
     let start = writer.stream_position()?;
     match codec {
         RsgCodec::Raw => {
-            write_files(writer, files, textures)?;
+            write_files(writer, files)?;
             return Ok(size);
         }
         RsgCodec::Zlib => {
-            let mut encoder = ZlibEncoder::new(&mut *writer, Compression::new(DEFAULT_ZLIB_LEVEL));
-            write_files(&mut encoder, files, textures)?;
+            let mut encoder = ZlibEncoder::new(&mut *writer, Compression::new(RSG_ZLIB_LEVEL));
+            write_files(&mut encoder, files)?;
             encoder
                 .finish()
                 .map_err(|source| RsbError::ZlibCompression { source })?;
         }
         RsgCodec::Zstd => {
             let mut data = Vec::with_capacity(size as usize);
-            write_files(&mut data, files, textures)?;
+            write_files(&mut data, files)?;
             let stored = super::zstd::compress_rsg_zstd(&data)?;
             writer.write_all(&stored)?;
             return position(writer, start);
@@ -85,12 +85,34 @@ pub fn pack_rsg_with_profile<W: Write + Seek>(
     flags: u32,
     profile: RsgProfile,
 ) -> Result<()> {
-    profile.validate(version, flags)?;
+    pack_indexed(writer, files, version, flags, profile, None)
+}
 
-    // Compute all offsets and validate the directory before writing.
+pub(crate) fn pack_indexed(
+    writer: &mut (impl Write + Seek),
+    files: &[UnpackedFile],
+    version: u32,
+    flags: u32,
+    profile: RsgProfile,
+    keys: Option<&crate::RsbResourceKeys<'_>>,
+) -> Result<()> {
+    profile.validate(version, flags)?;
+    let paths = keys.map(|keys| keys.encode(files)).transpose()?;
+
+    // Plan once. Both the directory offsets and the actual payload writer
+    // must follow the same order. The trie sorts its own keys independently.
+    let mut body = files.iter().enumerate().collect::<Vec<_>>();
+    body.sort_by_key(|(_, file)| {
+        if file.is_part1 {
+            Some(file.part1_info.as_ref().map_or(0, |p| p.id))
+        } else {
+            None
+        }
+    });
+    let mut previous_id = None;
     let mut sizes = [0_u32; 2];
     let mut entries = Vec::with_capacity(files.len());
-    for file in files {
+    for &(index, file) in &body {
         let len = file.data.len();
         let size = u32::try_from(len).map_err(|_| too_large())?;
         let total = &mut sizes[usize::from(file.is_part1)];
@@ -105,6 +127,9 @@ pub fn pack_rsg_with_profile<W: Write + Seek>(
                 .part1_info
                 .as_ref()
                 .ok_or_else(|| RsbError::MissingPart1Info(file.path.clone()))?;
+            if previous_id.replace(info.id) == Some(info.id) {
+                return Err(RsbError::Other(format!("duplicate texture ID {}", info.id)));
+            }
             RsgPayload::Part1(Part1Info {
                 offset,
                 size,
@@ -115,7 +140,10 @@ pub fn pack_rsg_with_profile<W: Write + Seek>(
         } else {
             RsgPayload::Part0(Part0Info { offset, size })
         };
-        entries.push((file.path.as_str(), payload));
+        let name = paths
+            .as_ref()
+            .map_or(file.path.as_str(), |names| names[index].as_str());
+        entries.push((name, payload));
     }
     let start = writer.stream_position()?;
     writer.write_all(&ZEROS[..FILE_LIST_OFFSET as usize])?;
@@ -126,18 +154,19 @@ pub fn pack_rsg_with_profile<W: Write + Seek>(
     let list_end = position(writer, start)?;
     writer.write_all(&ZEROS[..padding_for_data_len(list_end as usize)?])?;
     let general = position(writer, start)?;
+    let (ordinary, textures) = body.split_at(body.partition_point(|(_, file)| !file.is_part1));
     let stored0 = write_partition(
         writer,
-        files,
-        false,
+        ordinary,
+        RsgPart::General,
         profile.codec(flags, RsgPart::General),
         sizes[0],
     )?;
     let texture = position(writer, start)?;
     let stored1 = write_partition(
         writer,
-        files,
-        true,
+        textures,
+        RsgPart::Texture,
         profile.codec(flags, RsgPart::Texture),
         sizes[1],
     )?;

@@ -146,6 +146,17 @@ impl RsbHeader {
         )
     }
 
+    /// Relocate a copied packet without normalizing its descriptors or pool.
+    pub fn update_packet_range(
+        &self,
+        metadata: &mut [u8],
+        index: usize,
+        info: &RsgInfo,
+    ) -> Result<()> {
+        write_packet_range(self.rsg_record_mut(metadata, index)?, info);
+        Ok(())
+    }
+
     /// Update a re-encoded packet's location, mirrored sizes and pool allocation.
     /// Other fields, including pool flags and texture indices, retain their original values.
     pub fn update_packet_metadata(
@@ -156,8 +167,7 @@ impl RsbHeader {
         packet: &RsgHeader,
     ) -> Result<()> {
         let record = self.rsg_record_mut(metadata, index)?;
-        record[128..132].copy_from_slice(&info.rsg_offset.to_le_bytes());
-        record[132..136].copy_from_slice(&info.rsg_length.to_le_bytes());
+        write_packet_range(record, info);
         let fields = packet.descriptor_fields();
         // Short records end in their two PTX indices and may omit the last size.
         let length = if record.len() >= 184 { 36 } else { 32 };
@@ -175,4 +185,9 @@ impl RsbHeader {
         }
         Ok(())
     }
+}
+
+fn write_packet_range(record: &mut [u8], info: &RsgInfo) {
+    record[128..132].copy_from_slice(&info.rsg_offset.to_le_bytes());
+    record[132..136].copy_from_slice(&info.rsg_length.to_le_bytes());
 }

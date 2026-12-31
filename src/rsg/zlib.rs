@@ -7,8 +7,11 @@ use std::io::{Read, Write};
 /// Alignment used for compressed and uncompressed RSG packet data sections.
 pub const RSG_DATA_ALIGNMENT: usize = 4096;
 
-/// The zlib compression level used by [`compress_zlib`] and [`compress_rsg_zlib`].
+/// The zlib compression level used by [`compress_zlib`].
 pub const DEFAULT_ZLIB_LEVEL: u32 = 6;
+
+/// Default for aligned RSG sections, shared with Raw RSBP reconstruction.
+pub const RSG_ZLIB_LEVEL: u32 = 9;
 
 /// Returns whether `data` begins with a structurally valid zlib header.
 ///
@@ -77,10 +80,10 @@ pub fn decompress_zlib_exact(data: &[u8], expected_size: usize) -> Result<Vec<u8
     Ok(output)
 }
 
-/// Compresses data using the RSG convention: zlib level 6 followed by zero
+/// Compresses RSG data at level 9 followed by zero
 /// padding to a 4096-byte boundary.
 pub fn compress_rsg_zlib(data: &[u8]) -> Result<Vec<u8>> {
-    compress_rsg_zlib_with_level(data, DEFAULT_ZLIB_LEVEL)
+    compress_rsg_zlib_with_level(data, RSG_ZLIB_LEVEL)
 }
 
 /// Compresses data using the RSG zlib and alignment convention at `level`.

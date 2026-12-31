@@ -5,8 +5,11 @@ use crate::{
 use std::io::{Read, Seek, SeekFrom};
 
 fn unpack(directory: RsgDirectory, general: &[u8], textures: &[u8]) -> Result<Vec<UnpackedFile>> {
-    directory
-        .into_entries()
+    // Full materialization is the input to editing. Keep the original
+    // payload order even when the lookup directory is lexicographic.
+    let mut entries = directory.into_entries();
+    entries.sort_by_key(|entry| (entry.texture.is_some(), entry.offset));
+    entries
         .into_iter()
         .map(|entry| {
             let section = match entry.part() {

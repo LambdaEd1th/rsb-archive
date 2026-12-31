@@ -85,8 +85,6 @@ impl RsbSavePlan {
             if renamed {
                 fixed_name(&mut record[..128], &info.name)?;
             }
-            record[128..132].copy_from_slice(&info.rsg_offset.to_le_bytes());
-            record[132..136].copy_from_slice(&info.rsg_length.to_le_bytes());
             if changes.structural {
                 record[136..140].copy_from_slice(&info.pool_index.to_le_bytes());
                 record[196..200].copy_from_slice(&info.ptx_number.to_le_bytes());
@@ -101,6 +99,8 @@ impl RsbSavePlan {
             }
             if let Some(payload) = row.payload {
                 header.update_packet_metadata(&mut bytes, i, &info, &payload.header)?;
+            } else {
+                header.update_packet_range(&mut bytes, i, &info)?;
             }
             pos = end;
             packets.push(source);

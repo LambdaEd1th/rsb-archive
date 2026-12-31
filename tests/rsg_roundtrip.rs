@@ -223,3 +223,85 @@ fn legacy_short_sections_require_exact_inflation() {
     bytes[header.part0_offset as usize] = 0;
     assert!(rsb_archive::unpack_rsg_bytes(&bytes).is_err());
 }
+
+#[test]
+fn physical_order_survives_reopening_and_replacing_a_texture() {
+    use rsb_archive::{
+        RsgDirectory, RsgPart, RsgProfile, pack_rsg_with_profile, unpack_rsg_bytes_with_profile,
+    };
+    let mut files = sample_files();
+    files.swap(0, 1); // the ordinary file that sorts last was stored first
+    files[2].part1_info.as_mut().unwrap().id = 0;
+    let mut new = files[2].clone();
+    new.path = "000.PTX".into();
+    new.data = vec![0x33; 5121];
+    new.part1_info.as_mut().unwrap().id = 1;
+    files.insert(0, new);
+    for (profile, flags) in [
+        (RsgProfile::Standard, 0),
+        (RsgProfile::Standard, 3),
+        (RsgProfile::China, 2),
+    ] {
+        let pack = |files: &[UnpackedFile]| {
+            let mut out = Cursor::new(Vec::new());
+            pack_rsg_with_profile(&mut out, files, 4, flags, profile).unwrap();
+            out.into_inner()
+        };
+        let packet = pack(&files);
+        let (header, dir) = RsgDirectory::from_packet(&packet).unwrap();
+        assert_eq!(dir.entries()[0].path, "000.PTX");
+        let header = header.with_profile(profile).unwrap();
+        let tex = header
+            .section(RsgPart::Texture)
+            .from_packet(&packet)
+            .unwrap();
+        assert_eq!(&tex[..257], files[3].data);
+        assert_eq!(&tex[4096..4096 + 5121], files[0].data);
+        assert_eq!(dir.find("000.PTX").unwrap().offset, 4096);
+        assert_eq!(dir.find("DATA/LEVELS/INTRO.RTON").unwrap().offset, 0);
+        let reopened = unpack_rsg_bytes_with_profile(&packet, profile).unwrap();
+        assert_eq!(reopened[0].path, files[1].path);
+        assert_eq!(pack(&reopened), packet);
+    }
+}
+
+#[test]
+fn empty_zlib_general_has_one_aligned_frame_and_texture_stays_empty() {
+    use rsb_archive::{RsgPart, RsgProfile, compress_rsg_zlib, pack_rsg_with_profile};
+    for (profile, flags, expected) in [
+        (RsgProfile::Standard, 0, 0),
+        (RsgProfile::Standard, 1, 0),
+        (RsgProfile::Standard, 2, 4096),
+        (RsgProfile::Standard, 3, 4096),
+        (RsgProfile::China, 2, 0),
+    ] {
+        let mut writer = Cursor::new(Vec::new());
+        pack_rsg_with_profile(&mut writer, &[], 4, flags, profile).unwrap();
+        let bytes = writer.into_inner();
+        let h = RsgHeader::from_packet(&bytes)
+            .unwrap()
+            .with_profile(profile)
+            .unwrap();
+        assert_eq!((h.part0_size, h.part0_zlib, h.part1_zlib), (0, expected, 0));
+        assert_eq!(h.part1_offset, h.part0_offset + expected);
+        let range = h
+            .section(RsgPart::General)
+            .stored_range(bytes.len())
+            .unwrap();
+        assert_eq!(range.len(), expected as usize);
+        if expected != 0 {
+            assert_eq!(&bytes[range], compress_rsg_zlib(&[]).unwrap());
+        }
+    }
+}
+
+#[test]
+fn repeated_texture_id_is_rejected_before_emitting_any_bytes() {
+    let mut files = sample_files();
+    let mut tex = files[2].clone();
+    tex.path = "another.ptx".into();
+    files.push(tex);
+    let mut out = Cursor::new(Vec::new());
+    assert!(pack_rsg(&mut out, &files, 4, 3).is_err());
+    assert!(out.into_inner().is_empty());
+}

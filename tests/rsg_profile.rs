@@ -246,3 +246,47 @@ fn unreadable_candidates_and_non_rton_manifests_do_not_mask_valid_packets() {
         RsgProfile::Standard
     );
 }
+
+#[test]
+fn distinguishes_ambiguous_raw_general_data_from_a_verified_zlib_section() {
+    for (profile, expected) in [
+        (RsgProfile::China, None),
+        (RsgProfile::Standard, Some(RsgProfile::Standard)),
+    ] {
+        let mut packet = pack(&[general()], profile, 2);
+        let infos = [info(&packet, 0)];
+        let len = packet.len() as u64;
+        let mut cursor = Cursor::new(&packet);
+        cursor.set_position(27);
+        assert_eq!(
+            RsgProfile::detect_known(&mut cursor, 4, &infos, len).unwrap(),
+            expected
+        );
+        assert_eq!(cursor.position(), 27);
+        assert_eq!(
+            RsgProfile::detect(&mut cursor, 4, &infos, len).unwrap(),
+            RsgProfile::Standard
+        );
+        let plan = RsgProfile::detection(4, &infos, len);
+        assert_eq!(plan.fallback, None);
+        let probe = plan.probes[0];
+        let range = probe.range();
+        assert_eq!(probe.profile(), RsgProfile::Standard);
+        assert_eq!(
+            probe
+                .check(&packet[range.start as usize..range.end as usize])
+                .unwrap(),
+            expected.is_some()
+        );
+        packet[range.start as usize] = 0;
+        assert_eq!(
+            RsgProfile::detect_known(&mut Cursor::new(&packet), 4, &infos, len).unwrap(),
+            None
+        );
+        assert!(unpack_rsg_bytes(&packet).is_err());
+    }
+    assert_eq!(
+        RsgProfile::detection(3, &[], 0).fallback,
+        Some(RsgProfile::Standard)
+    );
+}

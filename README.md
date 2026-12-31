@@ -168,7 +168,10 @@ fn main() -> rsb_archive::Result<()> {
 }
 ```
 
-`pack_rsg` uses the standard two-bit compression flags.
+`pack_rsg` uses the standard two-bit compression flags. A compressed general
+section includes a padded zlib stream even when empty. Empty texture sections
+have no stream. RSG zlib uses level 9. The generic `compress_zlib` helper
+continues to use level 6.
 
 | Flag | Part 0 | Part 1 |
 | --- | --- | --- |
@@ -202,9 +205,12 @@ fn main() -> rsb_archive::Result<()> {
 }
 ```
 
-`RsgProfile::detect` probes a few texture frames and recognizes a raw
-flag-2 RTON v1 manifest when the last Zstandard texture has been removed.
-`RsgProfile::probes` exposes the same bounded ranges for asynchronous reads.
+`RsgProfile::detect_known` checks representative texture frames, a raw
+flag-2 RTON v1 manifest and a bounded equal-length zlib section. `None` signals
+an ambiguous bundle, for example after removing its last texture and manifest.
+Carry the source profile through a save or request an explicit choice.
+`RsgProfile::detect` defaults to Standard when ambiguous. Async readers can use
+`RsgProfile::detection` and each probe's packet index, range and profile.
 For a fixed header, call `RsgHeader::read_from(reader)?.with_profile(profile)?`.
 Use `section.codec` to distinguish raw, zlib and Zstandard data.
 
@@ -214,6 +220,23 @@ reads default to standard storage without a positive marker. Use
 packets. Use `pack_rsg_with_profile` and `RsbArchiveEdit::prepare_with_profile`
 for writes. `rebuild_rsb` detects the source profile, and
 `rebuild_rsb_with_profile` accepts an explicit choice.
+
+## Preserve layout during edits
+
+`rebuild_rsb` and `rebuild_rsb_with_profile` use the source directory’s case
+and separator conventions for both dictionaries. To prepare edits separately,
+use `RsbResourceKeys::new(&index)` and `RsbArchiveEdit::prepare_indexed`.
+Standalone packers write the keys supplied by the caller.
+
+Full unpacking returns files in physical order. Keep ordinary files in that
+order and append new ones. Packing orders textures by local ID. The file
+dictionary remains sorted by key. An archive edit copies untouched packets
+directly, so they keep their original compressed bytes.
+
+Use `PtxFormat::rsb_pitch(width, pitch)` after resolving the platform format.
+Zero requests a default. Linear rows retain valid padding. For 64 pixels,
+ASTC 5×5 uses 208, PVRTC4 uses 32 and iOS PVRTC4 + A8 uses 256. Code 30
+can also represent ETC1 palette data, which has no such PVRTC rule.
 
 ## Read a single RSG entry
 

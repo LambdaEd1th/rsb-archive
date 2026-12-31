@@ -36,6 +36,15 @@ fn descriptor(info: &RsgInfo) -> Option<[u32; 9]> {
     }))
 }
 
+/// Bounded read plan shared by synchronous and range-based archive readers.
+/// A successful probe selects [`RsgProbe::profile`]. If none match and no
+/// I/O or frame error occurred, `fallback` is `None` for an ambiguous v4 bundle.
+#[derive(Debug)]
+pub struct RsgDetection {
+    pub probes: Vec<RsgProbe>,
+    pub fallback: Option<RsgProfile>,
+}
+
 impl RsgProfile {
     pub fn validate(self, version: u32, flags: u32) -> Result<()> {
         if !matches!(version, 3 | 4) || (self == Self::China && version != 4) {
@@ -88,7 +97,7 @@ impl RsgProfile {
         }
         let mut probes = Vec::new();
         let mut manifest = None;
-        for info in infos {
+        for (index, info) in infos.iter().enumerate() {
             let Some([2, _, general, stored, size, _, offset, tex_stored, tex_size]) =
                 descriptor(info)
             else {
@@ -100,7 +109,9 @@ impl RsgProfile {
             let Ok(range) = info.packet_range(source_len) else {
                 continue;
             };
-            if let Some(probe) = RsgProbe::texture(range.clone(), offset, tex_stored, tex_size) {
+            if let Some(probe) =
+                RsgProbe::texture(index, range.clone(), offset, tex_stored, tex_size)
+            {
                 probes.push(probe);
             }
             // Deleting or recompressing the last Zstandard texture must
@@ -114,13 +125,14 @@ impl RsgProfile {
                 manifest = Some(RsgProbe {
                     offset: start,
                     stored,
+                    index,
                     marker: Marker::Manifest,
                 });
             }
         }
         // Prefer small, fully verifiable frames. Try other candidates
         // if an individual packet is damaged.
-        probes.sort_unstable_by_key(|p| (p.stored, p.offset));
+        probes.sort_unstable_by_key(|p| (p.stored, p.index));
         probes.truncate(4);
         if manifest.is_some() && Self::metadata_hint(version, infos) != Some(Self::Standard) {
             probes.extend(manifest);
@@ -128,36 +140,83 @@ impl RsgProfile {
         probes
     }
 
-    /// Detect a bundle's profile from its RSG table and representative sections.
-    /// Leaves the stream at its original position.
+    /// Include a small equal-length general partition as positive evidence
+    /// for Standard. A file inside a raw China section can itself be a zlib
+    /// stream, so check the full decoded length rather than just two bytes.
+    pub fn detection(version: u32, infos: &[RsgInfo], source_len: u64) -> RsgDetection {
+        let mut probes = Self::probes(version, infos, source_len);
+        let mut fallback = Some(Self::Standard);
+        if Self::metadata_hint(version, infos) != Some(Self::Standard) {
+            let mut general = None;
+            for (index, info) in infos.iter().enumerate() {
+                let Some([2, _, offset, stored, size, _, _, _, _]) = descriptor(info) else {
+                    continue;
+                };
+                if size == 0 || stored != size {
+                    continue;
+                }
+                fallback = None;
+                if stored <= 64 * 1024
+                    && general.is_none_or(|probe: RsgProbe| probe.stored > stored)
+                    && let Ok(range) = info.packet_range(source_len)
+                    && let Some(offset) = section_offset(range, offset, stored)
+                {
+                    general = Some(RsgProbe {
+                        offset,
+                        stored,
+                        index,
+                        marker: Marker::GeneralZlib,
+                    });
+                }
+            }
+            probes.extend(general);
+        }
+        RsgDetection { probes, fallback }
+    }
+
+    /// Return `None` when the available bytes do not establish which codec
+    /// to use for a flag-2 general partition. Callers may retain a known
+    /// source profile or request an explicit choice. Never retry failed zlib
+    /// decoding as raw data. Restores the stream position on errors too.
+    pub fn detect_known(
+        reader: &mut (impl Read + Seek),
+        version: u32,
+        infos: &[RsgInfo],
+        source_len: u64,
+    ) -> Result<Option<Self>> {
+        let plan = Self::detection(version, infos, source_len);
+        if plan.probes.is_empty() {
+            return Ok(plan.fallback);
+        }
+        let position = reader.stream_position()?;
+        let mut result = Ok(plan.fallback);
+        for probe in plan.probes {
+            let mut data = vec![0; probe.read_len()];
+            match probe
+                .read(reader, &mut data)
+                .and_then(|()| probe.check(&data))
+            {
+                Ok(true) if probe.profile() == Self::China || result.is_ok() => {
+                    result = Ok(Some(probe.profile()));
+                    break;
+                }
+                Ok(_) => (),
+                Err(error) => result = Err(error),
+            }
+        }
+        reader.seek(SeekFrom::Start(position))?;
+        result
+    }
+
+    /// Detect the archive profile, defaulting to Standard for an ambiguous
+    /// bundle. [`Self::detect_known`] distinguishes this case.
     pub fn detect(
         reader: &mut (impl Read + Seek),
         version: u32,
         infos: &[RsgInfo],
         source_len: u64,
     ) -> Result<Self> {
-        let probes = Self::probes(version, infos, source_len);
-        if probes.is_empty() {
-            return Ok(Self::Standard);
-        }
-        let position = reader.stream_position()?;
-        let mut result = Ok(Self::Standard);
-        for probe in probes {
-            let mut data = vec![0; probe.read_len()];
-            match probe
-                .read(reader, &mut data)
-                .and_then(|()| probe.check(&data))
-            {
-                Ok(true) => {
-                    result = Ok(Self::China);
-                    break;
-                }
-                Ok(false) => (),
-                Err(error) => result = Err(error),
-            }
-        }
-        reader.seek(SeekFrom::Start(position))?;
-        result
+        Ok(Self::detect_known(reader, version, infos, source_len)?.unwrap_or_default())
     }
 }
 
@@ -173,11 +232,13 @@ fn section_offset(packet: Range<u64>, offset: u32, stored: u32) -> Option<u64> {
 enum Marker {
     Texture(u32),
     Manifest,
+    GeneralZlib,
 }
 
-/// A bounded archive-relative range that can identify China storage.
+/// A bounded archive-relative range that can identify the storage convention.
 #[derive(Clone, Copy, Debug)]
 pub struct RsgProbe {
+    index: usize,
     offset: u64,
     stored: u32,
     marker: Marker,
@@ -187,13 +248,20 @@ impl RsgProbe {
     // Largest possible Zstandard frame header, including the signature.
     const PREFIX: usize = 18;
 
-    fn texture(packet: Range<u64>, offset: u32, stored: u32, expected: u32) -> Option<Self> {
+    fn texture(
+        index: usize,
+        packet: Range<u64>,
+        offset: u32,
+        stored: u32,
+        expected: u32,
+    ) -> Option<Self> {
         if expected == 0 || stored < 6 {
             return None;
         }
         Some(Self {
             offset: section_offset(packet, offset, stored)?,
             stored,
+            index,
             marker: Marker::Texture(expected),
         })
     }
@@ -203,6 +271,7 @@ impl RsgProbe {
             return None;
         }
         Self::texture(
+            0,
             packet,
             header.part1_offset,
             header.part1_zlib,
@@ -213,9 +282,24 @@ impl RsgProbe {
     fn read_len(self) -> usize {
         match self.marker {
             Marker::Manifest => 8,
+            Marker::GeneralZlib => self.stored as usize,
             Marker::Texture(_) if self.stored <= 64 * 1024 => self.stored as usize,
             Marker::Texture(_) => Self::PREFIX,
         }
+    }
+
+    /// Storage convention indicated by a successful check.
+    pub fn profile(self) -> RsgProfile {
+        match self.marker {
+            Marker::GeneralZlib => RsgProfile::Standard,
+            Marker::Manifest | Marker::Texture(_) => RsgProfile::China,
+        }
+    }
+
+    /// Position in the input packet table, retained when probes are sorted.
+    /// An editor can inspect a pending packet without rewriting the archive.
+    pub fn packet_index(self) -> usize {
+        self.index
     }
 
     pub fn range(self) -> Range<u64> {
@@ -243,6 +327,10 @@ impl RsgProbe {
 
     pub(super) fn matches_header(self, prefix: &[u8]) -> bool {
         match self.marker {
+            Marker::GeneralZlib => {
+                crate::is_zlib_stream(prefix)
+                    && crate::decompress_zlib_exact(prefix, self.stored as usize).is_ok()
+            }
             Marker::Manifest => prefix == b"RTON\x01\0\0\0",
             Marker::Texture(expected) => {
                 prefix.starts_with(&FRAME_MAGIC)
