@@ -33,6 +33,13 @@ pub enum PtxError {
         range: Range<usize>,
         payload_len: usize,
     },
+    #[error("PTX region ({x}, {y}, {width} × {height}) lies outside the texture")]
+    InvalidRegion {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
     #[error("invalid ETC1 palette alpha payload: {0}")]
     InvalidPalette(String),
     #[error("invalid ASTC block footprint {width}x{height}")]

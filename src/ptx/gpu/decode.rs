@@ -113,23 +113,6 @@ impl PtxGpuCodec {
         let width = descriptor.width;
         let height = descriptor.height;
         let texture = self.upload(descriptor)?;
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rsb-archive PTX RGBA decode target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let renderer = PtxPreviewRenderer::new(&self.device, wgpu::TextureFormat::Rgba8UnormSrgb);
         let padded_bytes_per_row = align_u32(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rsb-archive PTX RGBA readback"),
@@ -142,9 +125,24 @@ impl PtxGpuCodec {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rsb-archive PTX RGBA decode commands"),
             });
-        let mut preview = PreviewOptions::new(width, height);
-        preview.composite_alpha = false;
-        renderer.render(&mut encoder, &target_view, &texture, preview);
+        // Compute and CPU uploads are already RGBA8. Copy their bytes directly
+        // to avoid an extra sRGB sampling/rendering round trip.
+        let target = if texture.backend() == DecodeBackend::HardwareCompressed {
+            let target = self.create_rgba_texture(
+                width,
+                height,
+                Some("rsb-archive PTX RGBA decode target"),
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let renderer = PtxPreviewRenderer::new(&self.device, target.format());
+            let mut preview = PreviewOptions::new(width, height);
+            preview.composite_alpha = false;
+            renderer.render(&mut encoder, &view, &texture, preview);
+            target
+        } else {
+            texture.texture().clone()
+        };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -218,7 +216,9 @@ impl PtxGpuCodec {
             descriptor.width,
             descriptor.height,
             label,
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
         );
         let mut encoder = self
             .device
@@ -334,7 +334,9 @@ impl PtxGpuCodec {
             width,
             height,
             label,
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
         );
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {

@@ -1,6 +1,6 @@
 use image::RgbaImage;
 
-use super::{apply_a8, apply_etc1, decode_palette, decode_plane};
+use super::{apply_a8, apply_etc1, apply_palette, decode_plane, palette::decode_palette};
 use crate::error::{Result, RsbError};
 
 /// Decodes a color-only ETC1 payload into canonical RGBA8 pixels.
@@ -27,22 +27,14 @@ pub fn decode_etc1_a8_rgba8(
 
 /// Decodes the PvZ ETC1 palette-alpha layout into canonical RGBA8 pixels.
 pub fn decode_palette_alpha_rgba8(data: &[u8], width: u32, height: u32) -> Result<RgbaImage> {
-    let color_len =
-        usize::try_from(u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * 8)
-            .map_err(|_| RsbError::DeserializationError("PTX dimensions overflow".into()))?;
+    let color_len = crate::ptx::payload::etc1_plane_size(width, height).map_err(to_rsb_error)?;
     if data.len() < color_len {
         return Err(RsbError::DeserializationError(
             "insufficient ETC1 palette payload".into(),
         ));
     }
     let mut image = decode_plane(&data[..color_len], width, height).map_err(to_rsb_error)?;
-    let alpha = decode_palette(
-        &data[color_len..],
-        usize::try_from(u64::from(width) * u64::from(height))
-            .map_err(|_| RsbError::DeserializationError("PTX dimensions overflow".into()))?,
-    )
-    .map_err(to_rsb_error)?;
-    apply_alpha_values(&mut image, &alpha);
+    apply_palette(&mut image, &data[color_len..]).map_err(to_rsb_error)?;
     Ok(image)
 }
 
@@ -50,13 +42,9 @@ pub fn decode_palette_alpha_values(
     data: &[u8],
     num_pixels: usize,
 ) -> std::result::Result<Vec<u8>, String> {
-    decode_palette(data, num_pixels).map_err(|error| error.to_string())
-}
-
-fn apply_alpha_values(image: &mut RgbaImage, alpha: &[u8]) {
-    for (pixel, &value) in image.pixels_mut().zip(alpha) {
-        pixel[3] = value;
-    }
+    decode_palette(data, num_pixels)
+        .map(Iterator::collect)
+        .map_err(|error| error.to_string())
 }
 
 fn to_rsb_error(error: crate::ptx::PtxError) -> RsbError {

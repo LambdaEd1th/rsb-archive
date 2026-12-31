@@ -10,7 +10,7 @@ struct Params {
 }
 
 @group(0) @binding(0) var<storage, read> input_pixels: array<u32>;
-@group(0) @binding(1) var<storage, read_write> packets: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> packets: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
 
 const FACTORS: array<vec4<i32>, 16> = array(
@@ -52,9 +52,15 @@ fn morton_rect(x: u32, y: u32) -> u32 {
     return low | (high << (bits * 2u));
 }
 
-fn color_a(packet: vec2<u32>) -> vec4<i32> {
-    let color = (packet.y >> 1u) & 0x3fffu;
-    if (((packet.y >> 15u) & 1u) != 0u) {
+// The endpoint pass initialized every odd word. Read only those words
+// while neighboring invocations write their own even modulation words.
+fn endpoints(x: u32, y: u32) -> u32 {
+    return packets[2u * morton_rect(x, y) + 1u];
+}
+
+fn color_a(packet: u32) -> vec4<i32> {
+    let color = (packet >> 1u) & 0x3fffu;
+    if (((packet >> 15u) & 1u) != 0u) {
         let r = i32(color >> 9u); let g = i32((color >> 4u) & 0x1fu); let b = i32(color & 0xfu);
         return vec4<i32>((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 4) | b, 255);
     }
@@ -63,9 +69,9 @@ fn color_a(packet: vec2<u32>) -> vec4<i32> {
     return vec4<i32>((r << 4) | r, (g << 4) | g, (b << 5) | (b << 2) | (b >> 1), (a << 5) | (a << 2) | (a >> 1));
 }
 
-fn color_b(packet: vec2<u32>) -> vec4<i32> {
-    let color = (packet.y >> 16u) & 0x7fffu;
-    if (((packet.y >> 31u) & 1u) != 0u) {
+fn color_b(packet: u32) -> vec4<i32> {
+    let color = (packet >> 16u) & 0x7fffu;
+    if (((packet >> 31u) & 1u) != 0u) {
         let r = i32(color >> 10u); let g = i32((color >> 5u) & 0x1fu); let b = i32(color & 0x1fu);
         return vec4<i32>((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2), 255);
     }
@@ -93,10 +99,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let x0 = (gid.x + select(0xffffffffu, 0u, px >= 2u)) & mask_x;
             let x1 = (x0 + 1u) & mask_x;
             let factor = FACTORS[py * 4u + px];
-            let p0 = packets[morton_rect(x0, y0)];
-            let p1 = packets[morton_rect(x1, y0)];
-            let p2 = packets[morton_rect(x0, y1)];
-            let p3 = packets[morton_rect(x1, y1)];
+            let p0 = endpoints(x0, y0);
+            let p1 = endpoints(x1, y0);
+            let p2 = endpoints(x0, y1);
+            let p3 = endpoints(x1, y1);
             let ca = color_a(p0) * factor.x + color_a(p1) * factor.y
                 + color_a(p2) * factor.z + color_a(p3) * factor.w;
             let cb = color_b(p0) * factor.x + color_b(p1) * factor.y
@@ -115,5 +121,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let index = morton_rect(gid.x, gid.y);
-    packets[index] = vec2<u32>(modulation_data, packets[index].y);
+    packets[2u * index] = modulation_data;
 }

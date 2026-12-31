@@ -61,43 +61,22 @@ fn morton_rect(x: u32, y: u32) -> u32 {
     return low | (high << (bits * 2u));
 }
 
-fn color_a(packet: vec2<u32>) -> vec4<i32> {
-    let word = packet.y;
-    let color = (word >> 1u) & 0x3fffu;
-    if (((word >> 15u) & 1u) != 0u) {
-        let r = i32(color >> 9u);
-        let g = i32((color >> 4u) & 0x1fu);
-        let b = i32(color & 0xfu);
-        return vec4<i32>((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 4) | b, 255);
+// Keep RGB555 and A4 precision until the four neighbors have been filtered.
+fn endpoint(word: u32, is_a: bool) -> vec4<i32> {
+    if ((word & 0x8000u) != 0u) {
+        let blue = select(word & 31u, (word & 30u) | ((word >> 4u) & 1u), is_a);
+        return vec4<i32>(i32((word >> 10u) & 31u), i32((word >> 5u) & 31u), i32(blue), 15);
     }
-    let a = i32((color >> 11u) & 7u);
-    let r = i32((color >> 7u) & 0xfu);
-    let g = i32((color >> 3u) & 0xfu);
-    let b = i32(color & 7u);
-    return vec4<i32>(
-        (r << 4) | r, (g << 4) | g,
-        (b << 5) | (b << 2) | (b >> 1),
-        (a << 5) | (a << 2) | (a >> 1),
-    );
+    let rgb = vec3<u32>(word >> 8u, word >> 4u, word) & vec3<u32>(15u);
+    let expanded = rgb * 2u + rgb / 8u;
+    let blue = select(expanded.b, ((word & 14u) << 1u) | ((word >> 2u) & 3u), is_a);
+    return vec4<i32>(i32(expanded.r), i32(expanded.g), i32(blue), i32((word >> 11u) & 14u));
 }
 
-fn color_b(packet: vec2<u32>) -> vec4<i32> {
-    let word = packet.y;
-    let color = (word >> 16u) & 0x7fffu;
-    if (((word >> 31u) & 1u) != 0u) {
-        let r = i32(color >> 10u);
-        let g = i32((color >> 5u) & 0x1fu);
-        let b = i32(color & 0x1fu);
-        return vec4<i32>((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2), 255);
-    }
-    let a = i32((color >> 12u) & 7u);
-    let r = i32((color >> 8u) & 0xfu);
-    let g = i32((color >> 4u) & 0xfu);
-    let b = i32(color & 0xfu);
-    return vec4<i32>(
-        (r << 4) | r, (g << 4) | g, (b << 4) | b,
-        (a << 5) | (a << 2) | (a >> 1),
-    );
+fn interpolate(words: vec4<u32>, weights: vec4<i32>, is_a: bool) -> vec4<i32> {
+    let sum = endpoint(words.x, is_a) * weights.x + endpoint(words.y, is_a) * weights.y
+        + endpoint(words.z, is_a) * weights.z + endpoint(words.w, is_a) * weights.w;
+    return vec4<i32>(sum.rgb / 2 + sum.rgb / 64, sum.a + sum.a / 16);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -117,24 +96,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y0 = (block_y + offset_y) & mask_y;
     let x1 = (x0 + 1u) & mask_x;
     let y1 = (y0 + 1u) & mask_y;
-    let p0 = packets[morton_rect(x0, y0)];
-    let p1 = packets[morton_rect(x1, y0)];
-    let p2 = packets[morton_rect(x0, y1)];
-    let p3 = packets[morton_rect(x1, y1)];
+    let words = vec4<u32>(
+        packets[morton_rect(x0, y0)].y, packets[morton_rect(x1, y0)].y,
+        packets[morton_rect(x0, y1)].y, packets[morton_rect(x1, y1)].y,
+    );
     let factors = FACTORS[local_y * 4u + local_x];
-    let ca = color_a(p0) * factors.x + color_a(p1) * factors.y
-        + color_a(p2) * factors.z + color_a(p3) * factors.w;
-    let cb = color_b(p0) * factors.x + color_b(p1) * factors.y
-        + color_b(p2) * factors.z + color_b(p3) * factors.w;
+    let ca = interpolate(words, factors, true);
+    let cb = interpolate(words >> vec4<u32>(16u), factors, false);
 
     let packet = packets[morton_rect(block_x, block_y)];
     let modulation = (packet.x >> ((local_y * 4u + local_x) * 2u)) & 3u;
     let punch = (packet.y & 1u) != 0u;
     let weight_index = select(0u, 16u, punch) + modulation * 4u;
     let color = (ca * i32(WEIGHTS[weight_index])
-        + cb * i32(WEIGHTS[weight_index + 1u])) / vec4<i32>(128);
+        + cb * i32(WEIGHTS[weight_index + 1u])) / 8;
     var alpha = (ca.a * i32(WEIGHTS[weight_index + 2u])
-        + cb.a * i32(WEIGHTS[weight_index + 3u])) >> 7;
+        + cb.a * i32(WEIGHTS[weight_index + 3u])) >> 3;
     if (params.alpha_mode == 1u) {
         alpha = i32(read_byte(params.alpha_offset + gid.y * params.width + gid.x));
     }

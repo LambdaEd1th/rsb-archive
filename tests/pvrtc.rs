@@ -137,3 +137,21 @@ fn matches_twinning_pvrtc_reference_packets() {
         expected
     );
 }
+
+#[path = "support/pvrtc.rs"]
+mod reference;
+
+#[test]
+fn matches_powervr_endpoint_precision_and_punch_through() {
+    let mut bytes = reference::packets();
+    let mut expected = reference::pixels();
+    let decoded = decode_pvrtc_4bpp_rgba8(&bytes, 8, 8).unwrap();
+    assert_eq!(decoded.as_raw(), &expected);
+
+    for (i, pixel) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        pixel[3] = (i * 13) as u8;
+        bytes.push(pixel[3]);
+    }
+    let decoded = PtxDecoder::decode_rgba8(&bytes, 8, 8, 148, None, None, None, true).unwrap();
+    assert_eq!(decoded.into_raw(), expected);
+}

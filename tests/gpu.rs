@@ -1,5 +1,8 @@
 #![cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 
+#[path = "support/pvrtc.rs"]
+mod reference;
+
 use image::{Rgba, RgbaImage};
 use rsb_archive::{
     AstcQuality, DecodeBackend, EncodeBackend, GpuEncodeOptions, PtxDecoder, PtxDescriptor,
@@ -46,6 +49,18 @@ fn compute_codecs_create_valid_payloads_and_textures() {
             pipeline_error.is_none(),
             "all bundled WGSL pipelines must validate: {pipeline_error:?}"
         );
+
+        let actual = codec
+            .decode_rgba8(PtxTextureDescriptor {
+                data: &reference::packets(),
+                width: 8,
+                height: 8,
+                format: PtxFormat::Pvrtc4BppRgba,
+                label: Some("PowerVR reference pixels"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(actual, reference::pixels());
 
         let image = test_image(8, 8);
         let rgba = image.as_raw();
@@ -132,7 +147,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
         let etc_cpu_rgba = PtxDecoder::decode_rgba8(&etc1.data, 8, 8, 147, None, None, None, false)
             .unwrap()
             .into_raw();
-        assert_pixels_close(&etc_gpu_rgba, &etc_cpu_rgba, 1);
+        assert_eq!(etc_gpu_rgba, etc_cpu_rgba);
 
         let pvrtc_gpu_rgba = codec
             .decode_rgba8(PtxTextureDescriptor {
@@ -147,7 +162,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
         let pvrtc_cpu_rgba = decode_pvrtc_4bpp_rgba8(&pvrtc.data, 8, 8)
             .unwrap()
             .into_raw();
-        assert_pixels_close(&pvrtc_gpu_rgba, &pvrtc_cpu_rgba, 1);
+        assert_eq!(pvrtc_gpu_rgba, pvrtc_cpu_rgba);
 
         let pvrtc_a8_gpu_rgba = codec
             .decode_rgba8(PtxTextureDescriptor {
@@ -163,7 +178,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
             PtxDecoder::decode_rgba8(&pvrtc_a8.data, 8, 8, 148, None, None, None, false)
                 .unwrap()
                 .into_raw();
-        assert_pixels_close(&pvrtc_a8_gpu_rgba, &pvrtc_a8_cpu_rgba, 1);
+        assert_eq!(pvrtc_a8_gpu_rgba, pvrtc_a8_cpu_rgba);
 
         let etc1_a8_gpu_rgba = codec
             .decode_rgba8(PtxTextureDescriptor {
@@ -179,7 +194,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
             PtxDecoder::decode_rgba8(&etc1_a8.data, 8, 8, 147, Some(64), Some(100), None, false)
                 .unwrap()
                 .into_raw();
-        assert_pixels_close(&etc1_a8_gpu_rgba, &etc1_a8_cpu_rgba, 1);
+        assert_eq!(etc1_a8_gpu_rgba, etc1_a8_cpu_rgba);
 
         let etc1_compressed_gpu_rgba = codec
             .decode_rgba8(PtxTextureDescriptor {
@@ -203,7 +218,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
         )
         .unwrap()
         .into_raw();
-        assert_pixels_close(&etc1_compressed_gpu_rgba, &etc1_compressed_cpu_rgba, 1);
+        assert_eq!(etc1_compressed_gpu_rgba, etc1_compressed_cpu_rgba);
 
         let etc1_palette_gpu_rgba = codec
             .decode_rgba8(PtxTextureDescriptor {
@@ -219,10 +234,21 @@ fn compute_codecs_create_valid_payloads_and_textures() {
             PtxDecoder::decode_rgba8(&etc1_palette.data, 8, 8, 30, None, Some(1), None, false)
                 .unwrap()
                 .into_raw();
-        assert_pixels_close(&etc1_palette_gpu_rgba, &etc1_palette_cpu_rgba, 1);
+        assert_eq!(etc1_palette_gpu_rgba, etc1_palette_cpu_rgba);
+
+        for (format, encoded) in [
+            (PtxFormat::Etc1, &etc1),
+            (PtxFormat::Etc1A8, &etc1_a8),
+            (PtxFormat::Etc1CompressedAlpha, &etc1_compressed_alpha),
+            (PtxFormat::Etc1Palette, &etc1_palette),
+        ] {
+            let expected = PtxEncoder::encode_image(&image, PtxEncodeOptions::new(format)).unwrap();
+            assert_eq!(encoded.data, expected, "CPU/GPU {format:?} encoding");
+        }
 
         let odd = test_image(5, 7);
         for (format, expected_len) in [
+            (PtxFormat::Etc1, 32),
             (PtxFormat::Etc1A8, 67),
             (PtxFormat::Etc1CompressedAlpha, 64),
             (PtxFormat::Etc1Palette, 67),
@@ -232,6 +258,11 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 .await
                 .unwrap();
             assert_eq!(encoded.data.len(), expected_len, "{format:?}");
+            assert_eq!(
+                encoded.data,
+                PtxEncoder::encode_image(&odd, PtxEncodeOptions::new(format)).unwrap(),
+                "odd {format:?} encoding"
+            );
             let actual = codec
                 .decode_rgba8(PtxTextureDescriptor {
                     data: &encoded.data,
@@ -248,8 +279,43 @@ fn compute_codecs_create_valid_payloads_and_textures() {
             )
             .unwrap()
             .into_raw();
-            assert_pixels_close(&actual, &expected, 1);
+            assert_eq!(actual, expected);
         }
+
+        // Three-bit indices cross both byte and GPU word boundaries.
+        let mut compact = etc1.data.clone();
+        compact.extend([5, 7, 0, 15, 5, 13]);
+        compact.extend([0b00000101, 0b00111000, 0].repeat(8));
+        let actual = codec
+            .decode_rgba8(PtxTextureDescriptor {
+                data: &compact,
+                width: 8,
+                height: 8,
+                format: PtxFormat::Etc1Palette,
+                label: None,
+            })
+            .await
+            .unwrap();
+        let expected = PtxDecoder::decode_with_descriptor(
+            &compact,
+            PtxDescriptor::new(8, 8, PtxFormat::Etc1Palette).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual, expected.into_raw());
+
+        // One-dimensional A8 dispatch would exceed 65535 groups at this size.
+        let large = RgbaImage::from_fn(2048, 1024, |x, y| Rgba([0, 0, 0, (x + y * 13) as u8]));
+        let encoded = codec
+            .encode_fast_rgba8(
+                large.as_raw(),
+                2048,
+                1024,
+                GpuEncodeOptions::new(PtxFormat::Etc1A8),
+            )
+            .await
+            .unwrap();
+        let alpha = &encoded.data[2048 * 1024 / 2..];
+        assert!(alpha.iter().copied().eq(large.pixels().map(|p| p[3])));
 
         let etc_texture = codec
             .upload(PtxTextureDescriptor {
@@ -304,15 +370,6 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 .unwrap(),
             "GPU and CPU PVRTC+A8 payloads diverged"
         );
-        let cpu_palette =
-            PtxEncoder::encode_image(&image, PtxEncodeOptions::new(PtxFormat::Etc1Palette))
-                .unwrap();
-        assert_eq!(
-            &etc1_palette.data[32..],
-            &cpu_palette[32..],
-            "GPU and CPU ETC1 palette alpha streams diverged"
-        );
-
         // Ensure the high-quality CPU path remains independently usable with
         // the same format selected for an interactive GPU preview.
         assert_eq!(

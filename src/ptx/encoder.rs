@@ -6,7 +6,7 @@ use crate::ptx::codec::etc1::{Etc1Plane, encode_palette, encode_plane};
 use crate::ptx::codec::packed::{encode_linear, encode_tiled};
 use crate::ptx::codec::pvrtc::encode_pvrtc_4bpp_rgba8;
 use crate::ptx::error::{PtxError, Result};
-use crate::ptx::{ChannelOrder, PtxDescriptor, PtxFormat, Rgba8Surface};
+use crate::ptx::{ChannelOrder, PtxDescriptor, PtxFormat, PtxPayload, Rgba8Surface};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PtxEncodeOptions {
@@ -89,6 +89,18 @@ impl PtxEncoder {
 
     pub fn encode_image(image: &RgbaImage, options: PtxEncodeOptions) -> Result<Vec<u8>> {
         Self::encode_surface(Rgba8Surface::from_image(image), options)
+    }
+
+    /// Replace an ETC1 atlas region and return the complete PTX payload.
+    /// Only intersecting 4x4 blocks can change. Separate alpha is retained,
+    /// including compact palettes when they represent the new values.
+    pub fn replace_etc1_region(
+        payload: &PtxPayload<'_>,
+        x: u32,
+        y: u32,
+        replacement: Rgba8Surface<'_>,
+    ) -> Result<Vec<u8>> {
+        super::codec::etc1::replace_region(payload, x, y, replacement)
     }
 
     /// Encodes canonical RGBA8 pixels as ASTC without an intermediate image copy.

@@ -78,6 +78,13 @@ impl PtxFormat {
         }
     }
 
+    pub const fn is_etc1(self) -> bool {
+        matches!(
+            self,
+            Self::Etc1 | Self::Etc1A8 | Self::Etc1CompressedAlpha | Self::Etc1Palette
+        )
+    }
+
     pub const fn is_tiled(self) -> bool {
         matches!(
             self,

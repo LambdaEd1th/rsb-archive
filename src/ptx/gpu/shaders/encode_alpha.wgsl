@@ -3,7 +3,7 @@ struct Params {
     height: u32,
     reserved_0: u32,
     reserved_1: u32,
-    output_word_count: u32,
+    words_per_row: u32,
     reserved_2: u32,
     output_offset_words: u32,
     // 1 = raw A8 (four pixels/word), 3 = palette indices (eight pixels/word).
@@ -18,16 +18,10 @@ fn alpha_at(index: u32) -> u32 {
     return (input_pixels[index] >> 24u) & 0xffu;
 }
 
-fn reverse_nibble(value: u32) -> u32 {
-    return ((value & 1u) << 3u)
-        | ((value & 2u) << 1u)
-        | ((value & 4u) >> 1u)
-        | ((value & 8u) >> 3u);
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let invocation = gid.y * params.output_word_count + gid.x;
+    if (gid.x >= params.words_per_row) { return; }
+    let invocation = gid.y * params.words_per_row + gid.x;
     let pixel_count = params.width * params.height;
     if (params.mode == 1u) {
         let base = invocation * 4u;
@@ -51,10 +45,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let first = base + pair * 2u;
             var byte = 0u;
             if (first < pixel_count) {
-                byte |= reverse_nibble(alpha_at(first) >> 4u);
+                byte |= alpha_at(first) & 0xf0u;
             }
             if (first + 1u < pixel_count) {
-                byte |= reverse_nibble(alpha_at(first + 1u) >> 4u) << 4u;
+                byte |= alpha_at(first + 1u) >> 4u;
             }
             packed |= byte << (pair * 8u);
         }

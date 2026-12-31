@@ -1,6 +1,6 @@
 use image::RgbaImage;
 
-use super::decode_plane;
+use super::palette::decode_palette;
 use crate::ptx::error::{PtxError, Result};
 
 pub(crate) fn apply_a8(image: &mut RgbaImage, alpha: &[u8]) -> Result<()> {
@@ -18,10 +18,10 @@ pub(crate) fn apply_a8(image: &mut RgbaImage, alpha: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn apply_etc1(image: &mut RgbaImage, alpha: &[u8]) -> Result<()> {
-    let alpha_image = decode_plane(alpha, image.width(), image.height())?;
-    for (pixel, alpha_pixel) in image.pixels_mut().zip(alpha_image.pixels()) {
-        pixel[3] = alpha_pixel[1];
+pub(crate) fn apply_palette(image: &mut RgbaImage, data: &[u8]) -> Result<()> {
+    let values = decode_palette(data, image.as_raw().len() / 4)?;
+    for (pixel, alpha) in image.pixels_mut().zip(values) {
+        pixel[3] = alpha;
     }
     Ok(())
 }

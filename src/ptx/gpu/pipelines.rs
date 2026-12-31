@@ -16,7 +16,10 @@ impl Pipelines {
             decode_etc1: create_pipeline(
                 device,
                 "rsb-archive ETC1 compute decoder",
-                include_str!("shaders/decode_etc1.wgsl"),
+                concat!(
+                    include_str!("shaders/etc1.wgsl"),
+                    include_str!("shaders/decode_etc1.wgsl")
+                ),
             ),
             decode_pvrtc: create_pipeline(
                 device,
@@ -36,7 +39,10 @@ impl Pipelines {
             encode_etc1: create_pipeline(
                 device,
                 "rsb-archive ETC1 fast compute encoder",
-                include_str!("shaders/encode_etc1.wgsl"),
+                concat!(
+                    include_str!("shaders/etc1.wgsl"),
+                    include_str!("shaders/encode_etc1.wgsl")
+                ),
             ),
             encode_pvrtc_endpoints: create_pipeline(
                 device,

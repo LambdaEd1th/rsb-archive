@@ -33,7 +33,7 @@ pub(super) struct AlphaEncodeParams {
     pub height: u32,
     pub reserved_0: u32,
     pub reserved_1: u32,
-    pub output_word_count: u32,
+    pub words_per_row: u32,
     pub reserved_2: u32,
     pub output_offset_words: u32,
     pub mode: u32,

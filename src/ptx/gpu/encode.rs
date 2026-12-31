@@ -213,12 +213,15 @@ impl PtxGpuCodec {
         let pixels_per_word = if mode == 3 { 8 } else { 4 };
         let pixels = surface.width() as usize * surface.height() as usize;
         let word_count = usize_to_u32(pixels.div_ceil(pixels_per_word))?;
+        // A single row can exceed the dispatch limit on a 2048² A8 texture.
+        // Keep the stream contiguous even when a word straddles two rows.
+        let words_per_row = surface.width().div_ceil(pixels_per_word as u32);
         let params = AlphaEncodeParams {
             width: surface.width(),
             height: surface.height(),
             reserved_0: 0,
             reserved_1: 0,
-            output_word_count: word_count,
+            words_per_row,
             reserved_2: 0,
             output_offset_words: usize_to_u32(output_offset)? / 4,
             mode,
@@ -235,8 +238,8 @@ impl PtxGpuCodec {
             input,
             output,
             &uniform,
-            word_count,
-            1,
+            words_per_row,
+            word_count.div_ceil(words_per_row),
             "rsb-archive alpha plane encode pass",
         );
         Ok(())

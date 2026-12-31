@@ -66,9 +66,11 @@ The `rsb_archive::ptx::gpu` module provides:
   compressed-texture capabilities.
 
 Use `supported_optional_features(&adapter)` when requesting the WGPU device.
-The compute encoders prioritize interactive latency: ASTC uses a void-extent
-color per block and ETC1 uses an average-color individual-mode fit. Continue
-to use `PtxEncoder` for final, quality-oriented exports.
+CPU and compute ETC1 encoders score both block splits and the individual
+and differential modes with the same integer error metric. PVRTC1 4bpp
+decoders interpolate the RGB555 and A4 endpoints before expanding to RGBA8.
+The compute ASTC encoder uses a void-extent color per block for previews.
+Use `PtxEncoder` for quality-oriented ASTC exports.
 
 CPU and GPU APIs use the same resolved `PtxFormat`. `Etc1A8` represents an
 uncompressed A8 plane, while `Etc1CompressedAlpha` represents a second ETC1
@@ -119,6 +121,19 @@ fn decode(
 All payload length, block-grid, row-pitch, color-plane and alpha-plane
 validation lives in `PtxPayloadLayout`; backends do not independently guess
 plane offsets.
+
+## Replace an ETC1 sprite
+
+Resolve the original format with `PtxDescriptor::from_rsb_payload` and parse
+the bytes with `PtxPayload::parse`. Pass that payload, the top-left pixel
+coordinates and a borrowed `Rgba8Surface` to `PtxEncoder::replace_etc1_region`.
+
+The returned PTX preserves unchanged 4×4 blocks in each ETC1 plane. Pixels
+sharing a modified block can change through lossy recompression. A8 updates
+are pixel-exact. Palette indices are packed most-significant bit first.
+When a new opacity requires expanding a compact palette, update the RSB
+additional byte count from the new payload's `alpha()` length if the table
+stores that field. Preserve the original format code and scale.
 
 ## Read an RSB
 

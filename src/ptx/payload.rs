@@ -122,12 +122,13 @@ impl PtxPayloadLayout {
             }
             PtxFormat::Etc1Palette => {
                 let color_len = etc1_plane_size(width, height)?;
-                let alpha_len = match data {
-                    Some(data) => palette_alpha_len(data, color_len, pixels)?,
-                    None => 17usize
-                        .checked_add(pixels.div_ceil(2))
-                        .ok_or(PtxError::DimensionsOverflow)?,
+                let count = match data {
+                    Some(data) => *data
+                        .get(color_len)
+                        .ok_or_else(|| PtxError::InvalidPalette("missing palette count".into()))?,
+                    None => 16,
                 };
+                let alpha_len = crate::ptx::codec::etc1::palette_size(count, pixels)?;
                 let total_len = color_len
                     .checked_add(alpha_len)
                     .ok_or(PtxError::DimensionsOverflow)?;
@@ -222,27 +223,6 @@ pub(crate) fn pvrtc_plane_size(width: u32, height: u32) -> Result<usize> {
     }
     pixel_count(width, height)?
         .checked_div(2)
-        .ok_or(PtxError::DimensionsOverflow)
-}
-
-fn palette_alpha_len(data: &[u8], offset: usize, pixels: usize) -> Result<usize> {
-    let count = *data
-        .get(offset)
-        .ok_or_else(|| PtxError::InvalidPalette("missing palette count".into()))?
-        as usize;
-    let (palette_len, depth) = if count == 0 {
-        (0, 1)
-    } else {
-        let depth = (usize::BITS - count.saturating_sub(1).leading_zeros()) as usize;
-        (count, depth.max(1))
-    };
-    let stream_len = pixels
-        .checked_mul(depth)
-        .ok_or(PtxError::DimensionsOverflow)?
-        .div_ceil(8);
-    1usize
-        .checked_add(palette_len)
-        .and_then(|len| len.checked_add(stream_len))
         .ok_or(PtxError::DimensionsOverflow)
 }
 

@@ -2,7 +2,7 @@ use image::RgbaImage;
 
 use crate::error::{Result as RsbResult, RsbError};
 use crate::ptx::codec::astc::decode_astc_rgba8;
-use crate::ptx::codec::etc1::{apply_a8, apply_etc1, decode_palette, decode_plane};
+use crate::ptx::codec::etc1::{apply_a8, apply_etc1, apply_palette, decode_plane};
 use crate::ptx::codec::packed::{decode_linear, decode_tiled};
 use crate::ptx::codec::pvrtc::{decode_pvrtc_4bpp_a8_rgba8, decode_pvrtc_4bpp_rgba8};
 use crate::ptx::error::{PtxError, Result};
@@ -57,15 +57,12 @@ impl PtxDecoder {
             }
             PtxFormat::Etc1Palette => {
                 let mut image = decode_plane(payload.color(), descriptor.width, descriptor.height)?;
-                let alpha = decode_palette(
+                apply_palette(
+                    &mut image,
                     payload
                         .alpha()
                         .expect("ETC1 palette layout always contains alpha"),
-                    descriptor.width as usize * descriptor.height as usize,
                 )?;
-                for (pixel, value) in image.pixels_mut().zip(alpha) {
-                    pixel[3] = value;
-                }
                 Ok(image)
             }
             PtxFormat::Pvrtc4BppRgba => {
