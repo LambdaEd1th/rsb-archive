@@ -21,7 +21,7 @@ pub use edit::{
 pub use error::{Result, RsbError};
 pub use io::reader::Rsb;
 pub use io::writer::RsbWriter;
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-core")]
 pub use ptx::gpu::{
     DecodeBackend, EncodeBackend, GpuEncodeOptions, GpuEncodedPtx, PreviewOptions, PtxGpuCodec,
     PtxGpuError, PtxGpuFormat, PtxGpuTexture, PtxPreviewRenderer, PtxTextureDescriptor,

@@ -19,8 +19,8 @@ impl PtxGpuCodec {
         height: u32,
         options: GpuEncodeOptions,
     ) -> Result<GpuEncodedPtx> {
-        if !options.format.is_gpu_supported() {
-            return Err(PtxGpuError::UnsupportedFormat);
+        if !options.format.supports_gpu_encode() {
+            return Err(PtxGpuError::unsupported(options.format));
         }
         let stride = width
             .checked_mul(4)
@@ -44,6 +44,13 @@ impl PtxGpuCodec {
             layout.total_len
         };
         let padded_output_size = align_usize(gpu_output_size, 4)?;
+        if !self.fits_storage(rgba8.len() as u64)
+            || !self.fits_storage(padded_output_size as u64)
+            || !self.fits_dispatch(super::dispatch::groups(width, height))
+        {
+            return self.encode_cpu_fallback(surface, options);
+        }
+        let pipelines = pipelines.encoders(&self.device);
         let input = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {

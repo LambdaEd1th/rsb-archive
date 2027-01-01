@@ -6,7 +6,7 @@ use wgpu::util::DeviceExt;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PreviewUniform {
     scale: [f32; 2],
-    padding: [f32; 2],
+    logical_size: [f32; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,7 +69,7 @@ impl PtxPreviewRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -137,7 +137,7 @@ impl PtxPreviewRenderer {
                 label: Some("rsb-archive PTX preview parameters"),
                 contents: bytemuck::bytes_of(&PreviewUniform {
                     scale,
-                    padding: [0.0; 2],
+                    logical_size: [texture.width() as f32, texture.height() as f32],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });

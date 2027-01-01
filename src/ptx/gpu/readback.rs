@@ -29,7 +29,9 @@ pub(crate) async fn map_buffer(_device: &wgpu::Device, buffer: &wgpu::Buffer) ->
         let _ = sender.send(result);
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = _device.poll(wgpu::PollType::wait_indefinitely());
+    _device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|error| PtxGpuError::BufferAccess(error.to_string()))?;
     receiver.await.map_err(|_| PtxGpuError::CallbackDropped)??;
     let mapped = slice
         .get_mapped_range()

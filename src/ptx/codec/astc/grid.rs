@@ -176,7 +176,7 @@ pub(super) fn grids(w: u32, h: u32) -> &'static [Grid] {
 
 /// Single-plane modes for sharp two-color edges. Preserve the full grid
 /// on one axis, leaving 64 bits for unquantized RGBA endpoints.
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-core")]
 pub(crate) fn preview_modes(w: u32, h: u32) -> u32 {
     let modes = grids(w, h);
     let select = |horizontal: bool| {

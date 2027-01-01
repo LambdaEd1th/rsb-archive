@@ -1,6 +1,6 @@
 struct PreviewUniform {
     scale: vec2<f32>,
-    padding: vec2<f32>,
+    logical_size: vec2<f32>,
 }
 
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
@@ -30,5 +30,9 @@ fn vertex_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(source_texture, source_sampler, input.uv);
+    // Sample only the logical rectangle, even if the last compressed block
+    // contains padding. Clamp at pixel centers to avoid filtering in padding.
+    let size = preview.logical_size;
+    let pixel = clamp(input.uv * size, vec2<f32>(0.5), size - 0.5);
+    return textureSample(source_texture, source_sampler, pixel / vec2<f32>(textureDimensions(source_texture)));
 }

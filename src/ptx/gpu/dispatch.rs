@@ -27,24 +27,47 @@ pub(super) fn dispatch(
     height: u32,
     label: &'static str,
 ) {
-    let layout = pipeline.get_bind_group_layout(0);
+    dispatch_groups(
+        device,
+        encoder,
+        pipeline,
+        &[
+            input.as_entire_binding(),
+            output.as_entire_binding(),
+            uniform.as_entire_binding(),
+        ],
+        groups(width, height),
+        label,
+    );
+}
+
+pub(super) fn groups(width: u32, height: u32) -> [u32; 2] {
+    [
+        width.div_ceil(WORKGROUP_SIZE),
+        height.div_ceil(WORKGROUP_SIZE),
+    ]
+}
+
+pub(super) fn dispatch_groups(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    resources: &[wgpu::BindingResource<'_>],
+    [x, y]: [u32; 2],
+    label: &str,
+) {
+    let entries = resources
+        .iter()
+        .enumerate()
+        .map(|(i, r)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: r.clone(),
+        })
+        .collect::<Vec<_>>();
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
-        layout: &layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: input.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: output.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: uniform.as_entire_binding(),
-            },
-        ],
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
     });
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
@@ -52,9 +75,5 @@ pub(super) fn dispatch(
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bind_group, &[]);
-    pass.dispatch_workgroups(
-        width.div_ceil(WORKGROUP_SIZE),
-        height.div_ceil(WORKGROUP_SIZE),
-        1,
-    );
+    pass.dispatch_workgroups(x, y, 1);
 }

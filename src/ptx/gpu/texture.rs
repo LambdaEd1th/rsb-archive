@@ -25,6 +25,8 @@ impl PtxGpuTexture {
         }
     }
 
+    /// Physical allocation. Compressed formats can have complete edge blocks
+    /// beyond the logical image returned by width() and height().
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }

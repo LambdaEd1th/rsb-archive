@@ -14,6 +14,8 @@ pub struct PtxTextureDescriptor<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeBackend {
+    /// Native RGBA or BGRA bytes, with no decompression pass.
+    Direct,
     HardwareCompressed,
     Compute,
     CpuFallback,

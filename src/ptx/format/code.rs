@@ -92,6 +92,26 @@ impl PtxFormat {
         )
     }
 
+    /// GPU upload and readback accept all resolved two-dimensional PTX formats.
+    /// Actual acceleration also depends on the device's features and limits.
+    pub const fn supports_gpu_decode(self) -> bool {
+        match self {
+            Self::Astc {
+                block_width,
+                block_height,
+            } => crate::ptx::is_valid_astc_block_size(block_width, block_height),
+            Self::Unknown(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Only formats with a fast block encoder are accepted by encode_fast_rgba8.
+    pub const fn supports_gpu_encode(self) -> bool {
+        self.supports_gpu_decode() && self.is_gpu_supported()
+    }
+
+    /// Original set of compressed formats supported in both directions.
+    /// Use supports_gpu_decode or supports_gpu_encode for new callers.
     pub const fn is_gpu_supported(self) -> bool {
         matches!(
             self,

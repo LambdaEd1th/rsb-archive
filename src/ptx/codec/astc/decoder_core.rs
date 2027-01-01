@@ -519,6 +519,7 @@ static ENCODING_SEQ: ([IntegerEncoding; 256], usize) = {
     (result, len)
 };
 
+#[derive(Clone, Copy, Default)]
 struct TexelWeightParams {
     width: u32,
     height: u32,
@@ -527,20 +528,6 @@ struct TexelWeightParams {
     is_error: bool,
     void_extent_ldr: bool,
     void_extent_hdr: bool,
-}
-
-impl Default for TexelWeightParams {
-    fn default() -> Self {
-        TexelWeightParams {
-            width: 0,
-            height: 0,
-            is_dual_plane: false,
-            max_weight: 0,
-            is_error: false,
-            void_extent_ldr: false,
-            void_extent_hdr: false,
-        }
-    }
 }
 
 impl TexelWeightParams {
@@ -557,15 +544,24 @@ impl TexelWeightParams {
     }
 }
 
+// Block modes depend only on the low 11 bits. Cache their expansion and
+// invariant checks for both CPU decoding and the GPU preflight scan.
+static BLOCK_MODES: std::sync::LazyLock<[TexelWeightParams; 2048]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|mode| {
+            let mut grid = decode_block_mode(mode as u32);
+            if !grid.void_extent_ldr && !grid.void_extent_hdr && !grid.is_error {
+                grid.is_error = grid.get_num_weight_values() > 64
+                    || !(24..=96).contains(&grid.get_packed_bit_size());
+            }
+            grid
+        })
+    });
+
 /// Invert the block mode table for the encoder without a second layout parser.
 pub(super) fn weight_layout(mode: u16) -> Option<(u32, u32, bool, u32)> {
-    let grid = decode_block_info(&mut InputBitStream::new(u128::from(mode)));
-    if grid.is_error
-        || grid.void_extent_hdr
-        || grid.void_extent_ldr
-        || grid.get_num_weight_values() > 64
-        || !(24..=96).contains(&grid.get_packed_bit_size())
-    {
+    let grid = BLOCK_MODES.get(usize::from(mode))?;
+    if grid.is_error || grid.void_extent_hdr || grid.void_extent_ldr {
         return None;
     }
     Some((
@@ -576,11 +572,8 @@ pub(super) fn weight_layout(mode: u16) -> Option<(u32, u32, bool, u32)> {
     ))
 }
 
-fn decode_block_info(strm: &mut InputBitStream) -> TexelWeightParams {
+fn decode_block_mode(mode_bits: u32) -> TexelWeightParams {
     let mut params = TexelWeightParams::default();
-
-    // Read the entire block mode all at once
-    let mode_bits = strm.read_bits(11);
 
     // Does this match the void extent block mode?
     if (mode_bits & 0x01FF) == 0x1FC {
@@ -590,8 +583,8 @@ fn decode_block_info(strm: &mut InputBitStream) -> TexelWeightParams {
             params.void_extent_ldr = true;
         }
 
-        // Next two bits must be one.
-        if (mode_bits & 0x400) == 0 || strm.read_bit() == 0 {
+        // The second reserved bit is outside the mode and checked per block.
+        if (mode_bits & 0x400) == 0 {
             params.is_error = true;
         }
 
@@ -1371,6 +1364,103 @@ pub(super) fn interpolate(a: u8, b: u8, weight: u32) -> u8 {
     ((sum * 257 + 32) >> 14) as u8
 }
 
+// CPU decoding and GPU submission share the same validity checks. The
+// latter only needs header fields, never the decoded weights or colors.
+struct ColorHeader {
+    weight_params: TexelWeightParams,
+    n_partitions: usize,
+    partition_index: u32,
+    plane_idx: u32,
+    endpoint_mods: [u32; 4],
+    color_data_bits: u32,
+    endpoint_data: u128,
+    n_values: u32,
+}
+
+enum BlockHeader {
+    Solid(InputBitStream),
+    Colors(ColorHeader),
+}
+
+#[inline]
+fn parse_header(input: &[u8; 16], footprint: Footprint) -> Option<BlockHeader> {
+    let mut strm = InputBitStream::new(u128::from_le_bytes(*input));
+    let weight_params = BLOCK_MODES[strm.read_bits(11) as usize];
+    if weight_params.is_error || weight_params.void_extent_hdr {
+        return None;
+    }
+    if weight_params.void_extent_ldr {
+        return (strm.read_bit() == 1).then_some(BlockHeader::Solid(strm));
+    }
+    let n_weight_bits = weight_params.get_packed_bit_size();
+    let n_partitions = (strm.read_bits(2) + 1) as usize;
+    if weight_params.width > footprint.block_width
+        || weight_params.height > footprint.block_height
+        || (n_partitions == 4 && weight_params.is_dual_plane)
+    {
+        return None;
+    }
+
+    let mut endpoint_mods = [0; 4];
+    let (partition_index, base_cem) = if n_partitions == 1 {
+        endpoint_mods[0] = strm.read_bits(4);
+        (0, 0)
+    } else {
+        (strm.read_bits(10), strm.read_bits(6))
+    };
+    let base_mode = base_cem & 3;
+    let extra_cem_bits = if base_mode == 0 {
+        0
+    } else {
+        n_partitions as u32 * 3 - 4
+    };
+    let plane_bits = u32::from(weight_params.is_dual_plane) * 2;
+    let overhead = n_weight_bits + strm.get_bits_read() + extra_cem_bits + plane_bits;
+    let color_data_bits = 128u32.checked_sub(overhead)?;
+    let endpoint_data = strm.read_bits128(color_data_bits);
+    let plane_idx = strm.read_bits(plane_bits);
+    if base_mode != 0 {
+        // The low CEM bits follow the partition seed. The high bits precede
+        // the reversed weight stream. Each partition gets a class and mode.
+        let cem = (strm.read_bits(extra_cem_bits) << 4) | (base_cem >> 2);
+        for (i, mode) in endpoint_mods[..n_partitions].iter_mut().enumerate() {
+            let class = base_mode - 1 + ((cem >> i) & 1);
+            *mode = (class << 2) | ((cem >> (n_partitions + 2 * i)) & 3);
+        }
+    } else if n_partitions > 1 {
+        endpoint_mods[..n_partitions].fill(base_cem >> 2);
+    }
+    let n_values = endpoint_mods[..n_partitions]
+        .iter()
+        .map(|m| ((m >> 2) + 1) << 1)
+        .sum::<u32>();
+    if n_values > 18 || (n_values * 13).div_ceil(5) > color_data_bits {
+        return None;
+    }
+    Some(BlockHeader::Colors(ColorHeader {
+        weight_params,
+        n_partitions,
+        partition_index,
+        plane_idx,
+        endpoint_mods,
+        color_data_bits,
+        endpoint_data,
+        n_values,
+    }))
+}
+
+#[cfg(feature = "gpu-core")]
+pub(super) fn hardware_compatible(input: &[u8; 16], footprint: Footprint) -> Option<bool> {
+    Some(match parse_header(input, footprint)? {
+        // Keep the software decoder's treatment of non-canonical extents
+        // and unsupported HDR endpoints independent of driver behavior.
+        BlockHeader::Solid(_) => input[..8] == [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        BlockHeader::Colors(h) => h.endpoint_mods[..h.n_partitions]
+            .iter()
+            .all(|&m| super::LDR_ENDPOINTS & (1 << m) != 0),
+    })
+}
+
 /// Decode an ASTC block from a 16-byte buffer.
 ///
 ///  - `input` contains the raw ASTC data for one block.
@@ -1397,153 +1487,26 @@ pub fn astc_decode_block<F: FnMut(u32, u32, [u8; 4])>(
 ) -> bool {
     let block_width = footprint.block_width;
     let block_height = footprint.block_height;
-    let mut strm = InputBitStream::new(u128::from_le_bytes(*input));
-    let weight_params = decode_block_info(&mut strm);
-
-    // Was there an error?
-    if weight_params.is_error {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    if weight_params.void_extent_ldr {
-        fill_void_extent_ldr(&mut strm, &mut writer, block_width, block_height);
-        return true;
-    }
-
-    if weight_params.void_extent_hdr {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    if weight_params.width > block_width {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    if weight_params.height > block_height {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    if weight_params.get_num_weight_values() > 64 {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    let n_weight_bits = weight_params.get_packed_bit_size();
-
-    if !(24..=96).contains(&n_weight_bits) {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    // Read num partitions
-    let n_partitions = (strm.read_bits(2) + 1) as usize;
-    assert!(n_partitions <= 4);
-
-    if n_partitions == 4 && weight_params.is_dual_plane {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    // Based on the number of partitions, read the color endpoint32 mode for
-    // each partition.
-
-    // Determine partitions, partition index, and color endpoint32 modes
-    let plane_idx;
-    let partition_index;
-    let mut endpoint_mods = [0, 0, 0, 0];
-    let endpoint_mods = &mut endpoint_mods[0..n_partitions];
-
-    // Read extra config data...
-    let mut base_cem = 0;
-    if n_partitions == 1 {
-        endpoint_mods[0] = strm.read_bits(4);
-        partition_index = 0;
-    } else {
-        partition_index = strm.read_bits(10);
-        base_cem = strm.read_bits(6);
-    }
-    let base_mode = base_cem & 3;
-
-    let mut non_color_bits = n_weight_bits + strm.get_bits_read();
-
-    // Consider extra bits prior to texel data...
-    let mut extra_cem_bits = 0;
-    if base_mode != 0 {
-        match n_partitions {
-            2 => extra_cem_bits += 2,
-            3 => extra_cem_bits += 5,
-            4 => extra_cem_bits += 8,
-            _ => unreachable!(),
+    let ColorHeader {
+        weight_params,
+        n_partitions,
+        partition_index,
+        plane_idx,
+        endpoint_mods,
+        color_data_bits,
+        endpoint_data,
+        n_values,
+    } = match parse_header(input, footprint) {
+        Some(BlockHeader::Colors(header)) => header,
+        Some(BlockHeader::Solid(mut strm)) => {
+            fill_void_extent_ldr(&mut strm, &mut writer, block_width, block_height);
+            return true;
         }
-    }
-    non_color_bits += extra_cem_bits;
-
-    // Do we have a dual plane situation?
-    let mut plane_selector_bits = 0;
-    if weight_params.is_dual_plane {
-        plane_selector_bits = 2;
-    }
-    non_color_bits += plane_selector_bits;
-
-    if non_color_bits >= 128 {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
-
-    // Read color data...
-    let color_data_bits = 128 - non_color_bits;
-    let endpoint_data = strm.read_bits128(color_data_bits);
-
-    // Read the plane selection bits
-    plane_idx = strm.read_bits(plane_selector_bits);
-
-    // Read the rest of the cem
-    if base_mode != 0 {
-        let extra_cem = strm.read_bits(extra_cem_bits);
-        let mut cem = (extra_cem << 6) | base_cem;
-        cem >>= 2;
-
-        let mut c = [false; 4];
-        for c in &mut c[0..n_partitions] {
-            *c = (cem & 1) != 0;
-            cem >>= 1;
+        None => {
+            fill_error(&mut writer, block_width, block_height);
+            return false;
         }
-
-        let mut m = [0; 4];
-        for m in &mut m[0..n_partitions] {
-            *m = cem & 3;
-            cem >>= 2;
-        }
-
-        for (i, endpoint_mod) in endpoint_mods.iter_mut().enumerate() {
-            *endpoint_mod = base_mode;
-            if !c[i] {
-                *endpoint_mod -= 1;
-            }
-            *endpoint_mod <<= 2;
-            *endpoint_mod |= m[i];
-        }
-    } else if n_partitions > 1 {
-        let cem = base_cem >> 2;
-        endpoint_mods[0..n_partitions].fill(cem);
-    }
-
-    // Make sure everything up till here is sane.
-    for &endpoint_mod in endpoint_mods.iter() {
-        assert!(endpoint_mod < 16);
-    }
-    assert!(strm.get_bits_read() + weight_params.get_packed_bit_size() == 128);
-
-    // Figure out how many color values we have
-    let n_values = endpoint_mods.iter().map(|m| ((m >> 2) + 1) << 1).sum();
-
-    if n_values > 18 || (n_values * 13 + 4) / 5 > color_data_bits {
-        fill_error(&mut writer, block_width, block_height);
-        return false;
-    }
+    };
 
     // Decode color data
     let color_values = decode_color_values(endpoint_data, n_values, color_data_bits);

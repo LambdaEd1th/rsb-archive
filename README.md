@@ -41,7 +41,9 @@ Neither codec requires a C compiler, including on `wasm32-unknown-unknown`.
 ### Optional WGPU acceleration
 
 Enable `gpu` to use the PTX codec and preview renderer with a WGPU 31
-device and queue. Use the same WGPU major version in the calling application.
+device and queue, including WebGL2 rendering. Use `gpu-core` for native or
+WebGPU devices without pulling the WebGL2 backend into a Web Worker. The
+calling application must use the same WGPU major version.
 
 ```toml
 [dependencies]
@@ -51,20 +53,26 @@ rsb-archive = {
 }
 ```
 
-The `rsb_archive::ptx::gpu` module provides:
+Use `PtxFormat::supports_gpu_decode()` for all resolved PTX formats and
+`supports_gpu_encode()` for the fast ASTC, ETC1 and PVRTC encoders. Reuse a
+`PtxGpuCodec` per device to share pipelines, lookup tables and scratch buffers.
 
-- Direct ASTC and ETC1 sampling for block-aligned images on devices with
-  the matching WGPU feature. Other sizes use decoded uploads at their
-  original dimensions.
-- Portable WGSL ETC1 and PVRTC decoding to render-ready RGBA textures,
-  including PVRTC+A8, ETC1+A8, ETC1 with compressed alpha, and ETC1 palette
-  alpha payloads.
-- Fast block-parallel ASTC, ETC1, and PVRTC encoders for interactive previews,
-  with GPU-side A8, compressed-alpha, and palette-index generation.
-- RGBA readback and an aspect-fit `PtxPreviewRenderer` for surfaces or
-  offscreen render targets.
-- Automatic CPU fallback on WebGL2 or devices without the required compute or
-  compressed-texture capabilities.
+- `upload_payload` takes a validated `PtxPayload`. RGBA and BGRA can upload
+  directly. WGSL handles pitched rows, 32×32 tiles and packed channels.
+- Devices with ASTC or ETC2 can sample compressed blocks directly. The
+  allocation includes whole blocks at the edges. Use `PtxGpuTexture::width()`
+  and `height()` for logical dimensions. `PtxPreviewRenderer` clips sampling
+  to this rectangle and preserves the aspect ratio.
+- Portable WGSL handles all 14 two-dimensional ASTC LDR footprints, ETC1
+  with its separate alpha planes, and PVRTC4 with or without A8.
+- `decode_payload` returns tightly packed RGBA8. `decode_preview` accepts a
+  target width and height within the original image and applies a triangle
+  filter before readback. GPU rounding can vary slightly across devices.
+  Use `PtxDecoder` for byte-exact exports and edits.
+
+Insufficient compute or buffer limits select the CPU path. Uploading beyond
+the device's maximum texture dimension returns `TextureTooLarge`. Keep the
+original payload available for CPU recovery if a device or mapping fails.
 
 Use `supported_optional_features(&adapter)` when requesting the WGPU device.
 CPU and compute ETC1 encoders score both block splits and the individual

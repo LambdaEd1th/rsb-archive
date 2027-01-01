@@ -1,6 +1,6 @@
-//! WGPU acceleration and preview rendering for compressed PopCap PTX textures.
+//! WGPU acceleration and preview rendering for PopCap PTX textures.
 //!
-//! The module is enabled by the optional `gpu` Cargo feature. Applications
+//! The optional `gpu` and `gpu-core` features enable this module. Applications
 //! that only need format parsing keep the default GPU-independent dependency
 //! graph, while UI applications can opt into hardware ASTC/ETC sampling,
 //! portable compute decoding, fast compute encoding, and preview rendering.

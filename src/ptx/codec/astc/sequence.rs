@@ -6,7 +6,7 @@ use super::decoder_core::{
 };
 use std::sync::LazyLock;
 
-const LEVELS: [usize; 21] = [
+pub(super) const LEVELS: [usize; 21] = [
     2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 256,
 ];
 

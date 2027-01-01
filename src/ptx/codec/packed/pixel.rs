@@ -2,22 +2,24 @@ use crate::ptx::error::{PtxError, Result};
 use crate::ptx::{ChannelOrder, PtxFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Discriminants are the linear PTX codes consumed by decode_packed.wgsl.
+#[repr(u8)]
 pub(crate) enum PackedPixelFormat {
-    Rgba8888,
-    Rgba4444,
-    Rgb565,
-    Rgba5551,
-    A8,
-    L8,
-    La88,
-    Al88,
-    La44,
-    Al44,
-    Rgb332,
-    Rgb888,
-    Argb8888,
-    Argb4444,
-    Argb1555,
+    Rgba8888 = 0,
+    Rgba4444 = 1,
+    Rgb565 = 2,
+    Rgba5551 = 3,
+    A8 = 200,
+    L8 = 201,
+    La88 = 202,
+    Al88 = 203,
+    La44 = 204,
+    Al44 = 205,
+    Rgb332 = 206,
+    Rgb888 = 207,
+    Argb8888 = 208,
+    Argb4444 = 209,
+    Argb1555 = 210,
 }
 
 impl PackedPixelFormat {

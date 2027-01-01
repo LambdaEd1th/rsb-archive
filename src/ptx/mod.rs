@@ -4,7 +4,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod error;
 pub mod format;
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-core")]
 pub mod gpu;
 pub mod image;
 pub mod payload;
