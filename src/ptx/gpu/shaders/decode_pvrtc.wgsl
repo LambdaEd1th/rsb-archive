@@ -13,52 +13,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> output_pixels: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
 
-const FACTORS: array<vec4<i32>, 16> = array(
-    vec4<i32>(4, 4, 4, 4), vec4<i32>(2, 6, 2, 6),
-    vec4<i32>(8, 0, 8, 0), vec4<i32>(6, 2, 6, 2),
-    vec4<i32>(2, 2, 6, 6), vec4<i32>(1, 3, 3, 9),
-    vec4<i32>(4, 0, 12, 0), vec4<i32>(3, 1, 9, 3),
-    vec4<i32>(8, 8, 0, 0), vec4<i32>(4, 12, 0, 0),
-    vec4<i32>(16, 0, 0, 0), vec4<i32>(12, 4, 0, 0),
-    vec4<i32>(6, 6, 2, 2), vec4<i32>(3, 9, 1, 3),
-    vec4<i32>(12, 0, 4, 0), vec4<i32>(9, 3, 3, 1),
-);
-
-const WEIGHTS: array<u32, 32> = array(
-    8u, 0u, 8u, 0u, 5u, 3u, 5u, 3u,
-    3u, 5u, 3u, 5u, 0u, 8u, 0u, 8u,
-    8u, 0u, 8u, 0u, 4u, 4u, 4u, 4u,
-    4u, 4u, 0u, 0u, 0u, 8u, 0u, 8u,
-);
-
 fn read_byte(offset: u32) -> u32 {
     let packet = packets[offset >> 3u];
     let word = select(packet.x, packet.y, (offset & 4u) != 0u);
     return (word >> ((offset & 3u) * 8u)) & 0xffu;
-}
-
-fn spread_bits(value: u32) -> u32 {
-    var result = value & 0x0000ffffu;
-    result = (result | (result << 8u)) & 0x00ff00ffu;
-    result = (result | (result << 4u)) & 0x0f0f0f0fu;
-    result = (result | (result << 2u)) & 0x33333333u;
-    result = (result | (result << 1u)) & 0x55555555u;
-    return result;
-}
-
-fn morton_rect(x: u32, y: u32) -> u32 {
-    let minimum = min(params.blocks_x, params.blocks_y);
-    let mask = minimum - 1u;
-    let low = (spread_bits(x & mask) << 1u) | spread_bits(y & mask);
-    var bits = 0u;
-    var extent = minimum;
-    loop {
-        if (extent <= 1u) { break; }
-        extent >>= 1u;
-        bits += 1u;
-    }
-    let high = select(y >> bits, x >> bits, params.blocks_x > params.blocks_y);
-    return low | (high << (bits * 2u));
 }
 
 // Keep RGB555 and A4 precision until the four neighbors have been filtered.
@@ -100,18 +58,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         packets[morton_rect(x0, y0)].y, packets[morton_rect(x1, y0)].y,
         packets[morton_rect(x0, y1)].y, packets[morton_rect(x1, y1)].y,
     );
-    let factors = FACTORS[local_y * 4u + local_x];
+    let factors = bilinear_factors(local_x, local_y);
     let ca = interpolate(words, factors, true);
     let cb = interpolate(words >> vec4<u32>(16u), factors, false);
 
     let packet = packets[morton_rect(block_x, block_y)];
     let modulation = (packet.x >> ((local_y * 4u + local_x) * 2u)) & 3u;
     let punch = (packet.y & 1u) != 0u;
-    let weight_index = select(0u, 16u, punch) + modulation * 4u;
-    let color = (ca * i32(WEIGHTS[weight_index])
-        + cb * i32(WEIGHTS[weight_index + 1u])) / 8;
-    var alpha = (ca.a * i32(WEIGHTS[weight_index + 2u])
-        + cb.a * i32(WEIGHTS[weight_index + 3u])) >> 3;
+    let weights = select(vec4<i32>(0, 3, 5, 8), vec4<i32>(0, 4, 4, 8), punch);
+    let w = weights[modulation];
+    let color = (ca * (8 - w) + cb * w) / 8;
+    var alpha = select(color.a, 0, punch && modulation == 2u);
     if (params.alpha_mode == 1u) {
         alpha = i32(read_byte(params.alpha_offset + gid.y * params.width + gid.x));
     }

@@ -22,7 +22,29 @@ fn unpack(pixel: u32) -> vec3<i32> {
 }
 
 // Row-major input and column-major selectors, matching codec/etc1/fit.rs.
-var<private> pixels: array<vec3<i32>, 16>;
+// Keep each packed row in a register and replicate the final edge pixel.
+var<private> row0: vec4<u32>;
+var<private> row1: vec4<u32>;
+var<private> row2: vec4<u32>;
+var<private> row3: vec4<u32>;
+
+fn load_row(x: u32, y: u32) -> vec4<u32> {
+    let start = min(y, params.height - 1u) * params.width;
+    let last = params.width - 1u;
+    return vec4<u32>(
+        input_pixels[start + x],
+        input_pixels[start + min(x + 1u, last)],
+        input_pixels[start + min(x + 2u, last)],
+        input_pixels[start + min(x + 3u, last)],
+    );
+}
+
+fn pixel_at(index: u32) -> vec3<i32> {
+    let upper = select(row0, row1, (index & 4u) != 0u);
+    let lower = select(row2, row3, (index & 4u) != 0u);
+    return unpack(select(upper, lower, index >= 8u)[index & 3u]);
+}
+
 struct Fit {
     header: u32,
     selectors: u32,
@@ -34,14 +56,15 @@ fn pixel_index(flip: bool, side: u32, i: u32) -> u32 {
 }
 
 fn fit_half(flip: bool, side: u32, base: vec3<i32>) -> Fit {
-    var best = Fit(0u, 0u, 0xffffffffu);
+    var best = vec2<u32>(0u);
+    var best_error = 0xffffffffu;
     for (var table = 0u; table < 8u; table += 1u) {
         var error = 0u;
         var bits = 0u;
-        let modifiers = MODIFIERS[table];
+        let modifiers = etc_modifiers(table);
         for (var i = 0u; i < 8u; i += 1u) {
             let idx = pixel_index(flip, side, i);
-            let pixel = pixels[idx];
+            let pixel = pixel_at(idx);
             var minimum = 0xffffffffu;
             var choice = 0u;
             for (var s = 0u; s < 4u; s += 1u) {
@@ -56,26 +79,28 @@ fn fit_half(flip: bool, side: u32, base: vec3<i32>) -> Fit {
                 }
             }
             error += minimum;
-            if (error >= best.error) { break; }
+            if (error >= best_error) { break; }
             let offset = (idx % 4u) * 4u + idx / 4u;
             bits |= ((choice & 1u) | ((choice >> 1u) << 16u)) << offset;
         }
-        if (error < best.error) {
-            best = Fit(table << (5u - side * 3u), bits, error);
+        if (error < best_error) {
+            best = vec2<u32>(table << (5u - side * 3u), bits);
+            best_error = error;
             if (error == 0u) { break; }
         }
     }
-    return best;
+    return Fit(best.x, best.y, best_error);
 }
 
 fn fit_split(flip: bool) -> Fit {
     var a = vec3<i32>(0);
     var b = vec3<i32>(0);
     for (var i = 0u; i < 8u; i += 1u) {
-        a += pixels[pixel_index(flip, 0u, i)];
-        b += pixels[pixel_index(flip, 1u, i)];
+        a += pixel_at(pixel_index(flip, 0u, i));
+        b += pixel_at(pixel_index(flip, 1u, i));
     }
-    var best = Fit(0u, 0u, 0xffffffffu);
+    var best = vec2<u32>(0u);
+    var best_error = 0xffffffffu;
     for (var mode = 0u; mode < 2u; mode += 1u) {
         let differential = mode == 0u;
         let levels = select(15, 31, differential);
@@ -91,30 +116,32 @@ fn fit_split(flip: bool) -> Fit {
         let base_a = select(first * 17, first * 8 + first / 4, differential);
         let base_b = select(second * 17, second * 8 + second / 4, differential);
         let left = fit_half(flip, 0u, base_a);
-        if (left.error >= best.error) { continue; }
+        if (left.error >= best_error) { continue; }
         let right = fit_half(flip, 1u, base_b);
         let error = left.error + right.error;
-        if (error < best.error) {
-            best = Fit(header | left.header | right.header, left.selectors | right.selectors, error);
+        if (error < best_error) {
+            best = vec2<u32>(header | left.header | right.header, left.selectors | right.selectors);
+            best_error = error;
             if (error == 0u) { break; }
         }
     }
-    return best;
+    return Fit(best.x, best.y, best_error);
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) { return; }
-    for (var i = 0u; i < 16u; i += 1u) {
-        let x = min(gid.x * 4u + i % 4u, params.width - 1u);
-        let y = min(gid.y * 4u + i / 4u, params.height - 1u);
-        pixels[i] = unpack(input_pixels[y * params.width + x]);
-    }
-    var best = fit_split(false);
-    if (best.error != 0u) {
+    let origin = gid.xy * 4u;
+    row0 = load_row(origin.x, origin.y);
+    row1 = load_row(origin.x, origin.y + 1u);
+    row2 = load_row(origin.x, origin.y + 2u);
+    row3 = load_row(origin.x, origin.y + 3u);
+    let first = fit_split(false);
+    var best = vec2<u32>(first.header, first.selectors);
+    if (first.error != 0u) {
         let other = fit_split(true);
-        if (other.error < best.error) { best = other; }
+        if (other.error < first.error) { best = vec2<u32>(other.header, other.selectors); }
     }
     let index = params.output_offset_words / 2u + gid.y * params.blocks_x + gid.x;
-    output_blocks[index] = vec2<u32>(byte_swap(best.header), byte_swap(best.selectors));
+    output_blocks[index] = vec2<u32>(byte_swap(best.x), byte_swap(best.y));
 }

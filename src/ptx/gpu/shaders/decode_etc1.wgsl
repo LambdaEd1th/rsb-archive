@@ -69,7 +69,7 @@ fn decode_pixel(byte_offset: u32, block_index: u32, local_x: u32, local_y: u32) 
     let negative = ((low >> (selector_bit + 16u)) & 1u) != 0u;
     let first = select(local_x < 2u, local_y < 2u, flipped);
     let table = select(table2, table1, first);
-    var modifier = MODIFIERS[table][magnitude];
+    var modifier = etc_modifiers(table)[magnitude];
     if (negative) {
         modifier = -modifier;
     }

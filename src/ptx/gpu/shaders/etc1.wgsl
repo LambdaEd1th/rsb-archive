@@ -1,13 +1,8 @@
-const MODIFIERS: array<vec2<i32>, 8> = array(
-    vec2<i32>(2, 8),
-    vec2<i32>(5, 17),
-    vec2<i32>(9, 29),
-    vec2<i32>(13, 42),
-    vec2<i32>(18, 60),
-    vec2<i32>(24, 80),
-    vec2<i32>(33, 106),
-    vec2<i32>(47, 183),
-);
+fn etc_modifiers(table: u32) -> vec2<i32> {
+    let small = select(vec4<i32>(2, 5, 9, 13), vec4<i32>(18, 24, 33, 47), table >= 4u);
+    let large = select(vec4<i32>(8, 17, 29, 42), vec4<i32>(60, 80, 106, 183), table >= 4u);
+    return vec2<i32>(small[table & 3u], large[table & 3u]);
+}
 
 fn byte_swap(value: u32) -> u32 {
     return ((value & 0x000000ffu) << 24u)

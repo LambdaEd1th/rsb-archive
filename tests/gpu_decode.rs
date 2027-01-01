@@ -154,6 +154,31 @@ fn astc_uses_all_footprints_and_clips_both_edges() {
 }
 
 #[test]
+fn astc_compute_handles_full_digit_groups_and_maximum_scratch_indices() {
+    pollster::block_on(async {
+        let Some(codec) = codec(false, wgpu::Limits::default()).await else {
+            return;
+        };
+        // Synthetic 8x8 blocks exercise modes outside the fast encoder's subset.
+        let data = [
+            0x2aad_a4c9_523c_dade_a1a7_c3c4_b8cc_b006_u128, // 192 levels, 32-bit trit window
+            0x4599_5459_26c6_5ad3_0a20_2a00_04f8_3402,      // 160 levels, partial quint group
+            0x8679_4c33_5406_cad3_c464_0612_0968_f806,      // four partitions, 18 endpoint values
+            0x9f42_7bde_c484_3759_0000_0000_32f0_0544,      // 64 weights
+            0xbdca_c744_d5ca_b827_c000_0000_d526_0445,      // 64 weights, two planes
+        ]
+        .map(u128::to_le_bytes);
+        let desc = PtxDescriptor::new(40, 8, PtxFormat::from(163)).unwrap();
+        let payload = PtxPayload::parse(data.as_flattened(), desc).unwrap();
+        assert_eq!(
+            codec.upload_payload(&payload, None).unwrap().backend(),
+            DecodeBackend::Compute
+        );
+        check_preview(&codec, &payload, 0).await;
+    });
+}
+
+#[test]
 fn malformed_blocks_report_coordinates_before_any_upload() {
     pollster::block_on(async {
         let Some(codec) = codec(true, wgpu::Limits::default()).await else {

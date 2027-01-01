@@ -17,30 +17,6 @@ fn unpack(pixel: u32) -> vec4<u32> {
     return vec4<u32>(pixel & 0xffu, (pixel >> 8u) & 0xffu, (pixel >> 16u) & 0xffu, pixel >> 24u);
 }
 
-fn spread_bits(value: u32) -> u32 {
-    var result = value & 0x0000ffffu;
-    result = (result | (result << 8u)) & 0x00ff00ffu;
-    result = (result | (result << 4u)) & 0x0f0f0f0fu;
-    result = (result | (result << 2u)) & 0x33333333u;
-    result = (result | (result << 1u)) & 0x55555555u;
-    return result;
-}
-
-fn morton_rect(x: u32, y: u32) -> u32 {
-    let minimum = min(params.blocks_x, params.blocks_y);
-    let mask = minimum - 1u;
-    let low = (spread_bits(x & mask) << 1u) | spread_bits(y & mask);
-    var bits = 0u;
-    var extent = minimum;
-    loop {
-        if (extent <= 1u) { break; }
-        extent >>= 1u;
-        bits += 1u;
-    }
-    let high = select(y >> bits, x >> bits, params.blocks_x > params.blocks_y);
-    return low | (high << (bits * 2u));
-}
-
 fn quantize_floor(value: u32, bits: u32) -> u32 {
     return value * ((1u << bits) - 1u) / 255u;
 }

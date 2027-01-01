@@ -14,18 +14,11 @@ struct VertexOutput {
 
 @vertex
 fn vertex_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    const POSITIONS: array<vec2<f32>, 6> = array(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
-        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-    );
-    const UVS: array<vec2<f32>, 6> = array(
-        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0),
-    );
-    var output: VertexOutput;
-    output.position = vec4<f32>(POSITIONS[index] * preview.scale, 0.0, 1.0);
-    output.uv = UVS[index];
-    return output;
+    // Two triangles with shared top-left and bottom-right corners.
+    let u = select(0.0, 1.0, index == 1u || index >= 4u);
+    let v = select(0.0, 1.0, index < 2u || index == 4u);
+    let xy = vec2<f32>(2.0 * u - 1.0, 1.0 - 2.0 * v) * preview.scale;
+    return VertexOutput(vec4<f32>(xy, 0.0, 1.0), vec2<f32>(u, v));
 }
 
 @fragment

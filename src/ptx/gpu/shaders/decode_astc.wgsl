@@ -19,19 +19,25 @@ struct Tables {
 @group(0) @binding(2) var<uniform> p: Params;
 @group(0) @binding(3) var<storage, read> tables: Tables;
 
-// Up to 18 endpoint values. Zero padding permits an eight-value read for
-// the last partition even when its endpoint mode uses fewer channels.
-var<workgroup> values: array<i32, 24>;
-var<workgroup> weights: array<u32, 64>;
-var<workgroup> lo: array<vec4<u32>, 4>;
-var<workgroup> hi: array<vec4<u32>, 4>;
+// One invocation writes each column. Naga 31 gives workgroup arrays an
+// ArrayStride that violates VUID-StandaloneSpirv-None-10684. All stored
+// values are integers in 0..255, exactly representable in f32. Decoding
+// and interpolation still use integer arithmetic.
+var<workgroup> colors0: mat4x4f;
+var<workgroup> colors1: mat2x4f;
+var<workgroup> weights0: mat4x4f;
+var<workgroup> weights1: mat4x4f;
+var<workgroup> weights2: mat4x4f;
+var<workgroup> weights3: mat4x4f;
+var<workgroup> lo: mat4x4f;
+var<workgroup> hi: mat4x4f;
 
 fn bits(v: vec4<u32>, pos: u32, n: u32) -> u32 {
     let i = min(3u, pos >> 5u);
     let r = pos & 31u;
     let x = v[i] >> r;
     let y = select(0u, v[min(i + 1u, 3u)] << ((32u - r) & 31u), r != 0u);
-    return (x | y) & ((1u << n) - 1u);
+    return (x | y) & select((1u << (n & 31u)) - 1u, 0xffffffffu, n == 32u);
 }
 
 fn bounded(v: vec4<u32>, pos: u32, n: u32, end: u32) -> u32 {
@@ -48,26 +54,52 @@ fn sequence(v: vec4<u32>, start: u32, end: u32, q: u32, k: u32) -> u32 {
     if (kind == 1u) {
         let m = k % 5u;
         let first = start + (k / 5u) * (n * 5u + 8u);
-        let a = bounded(v, first + n, 2u, end);
-        let b = bounded(v, first + n * 2u + 2u, 2u, end);
-        let c = bounded(v, first + n * 3u + 4u, 1u, end);
-        let d = bounded(v, first + n * 4u + 5u, 2u, end);
-        let e = bounded(v, first + n * 5u + 7u, 1u, end);
-        let t = a | (b << 2u) | (c << 4u) | (d << 5u) | (e << 7u);
+        // Starting after the first integer's low bits, the remainder of
+        // a group fits in one word (4 * 6 + 8 bits for 192 levels).
+        let group = bounded(v, first + n, 4u * n + 8u, end);
+        let t = (group & 3u) | ((group >> n) & 12u) | ((group >> (2u * n)) & 16u)
+            | ((group >> (3u * n)) & 96u) | ((group >> (4u * n)) & 128u);
         digit = (tables.trits[t] >> (m * 2u)) & 3u;
         pos = first + n * m + (m * 8u + 4u) / 5u;
     } else if (kind == 2u) {
         let m = k % 3u;
         let first = start + (k / 3u) * (n * 3u + 7u);
-        let a = bounded(v, first + n, 3u, end);
-        let b = bounded(v, first + n * 2u + 3u, 2u, end);
-        let c = bounded(v, first + n * 3u + 5u, 2u, end);
-        let t = a | (b << 3u) | (c << 5u);
+        let group = bounded(v, first + n, 2u * n + 7u, end);
+        let t = (group & 7u) | ((group >> n) & 24u) | ((group >> (2u * n)) & 96u);
         digit = (tables.quints[t] >> (m * 3u)) & 7u;
         pos = first + n * m + (m * 7u + 2u) / 3u;
     }
     let code = bits(v, pos, n) | (digit << n);
     return tables.tail[(q >> 8u) + code];
+}
+
+// Four adjacent integers share a column. Pad the last column so a
+// partition can read its endpoints in pairs regardless of the mode.
+fn column(v: vec4<u32>, start: u32, end: u32, q: u32, first: u32, count: u32) -> vec4f {
+    var result = vec4f(0.0);
+    for (var i = 0u; i < 4u && first + i < count; i++) {
+        result[i] = f32(sequence(v, start, end, q, first + i));
+    }
+    return result;
+}
+
+fn color_pair(i: u32) -> vec2<i32> {
+    var c: vec4f;
+    if (i < 16u) { c = colors0[i >> 2u]; }
+    else { c = colors1[(i - 16u) >> 2u]; }
+    return vec2<i32>(select(c.xy, c.zw, (i & 2u) != 0u));
+}
+
+fn weight(i: u32) -> u32 {
+    let col = (i >> 2u) & 3u;
+    let row = i & 3u;
+    switch i >> 4u {
+        case 0u: { return u32(weights0[col][row]); }
+        case 1u: { return u32(weights1[col][row]); }
+        case 2u: { return u32(weights2[col][row]); }
+        case 3u: { return u32(weights3[col][row]); }
+        default: { return 0u; }
+    }
 }
 
 fn contract(a: vec4<i32>) -> vec4<i32> {
@@ -79,45 +111,43 @@ fn pair(base: i32, delta: i32) -> vec2<i32> {
 }
 
 fn endpoints(id: u32, offset: u32, fmt: u32) {
-    let v0 = values[offset];
-    let v1 = values[offset + 1u];
-    let v2 = values[offset + 2u];
-    let v3 = values[offset + 3u];
-    let v4 = values[offset + 4u];
-    let v5 = values[offset + 5u];
-    let v6 = values[offset + 6u];
-    let v7 = values[offset + 7u];
+    let p0 = color_pair(offset);
+    let p1 = color_pair(offset + 2u);
+    let p2 = color_pair(offset + 4u);
+    let p3 = color_pair(offset + 6u);
     var a = vec4<i32>(255, 0, 255, 255);
     var b = a;
     switch fmt {
         case 0u, 4u: {
-            a = vec4<i32>(v0, v0, v0, select(255, v2, fmt == 4u));
-            b = vec4<i32>(v1, v1, v1, select(255, v3, fmt == 4u));
+            a = vec4<i32>(p0.x, p0.x, p0.x, select(255, p1.x, fmt == 4u));
+            b = vec4<i32>(p0.y, p0.y, p0.y, select(255, p1.y, fmt == 4u));
         }
         case 1u: {
-            let l = (v0 >> 2u) | (v1 & 192);
-            let h = l + (v1 & 63);
+            let l = (p0.x >> 2u) | (p0.y & 192);
+            let h = l + (p0.y & 63);
             a = vec4<i32>(l, l, l, 255);
             b = vec4<i32>(h, h, h, 255);
         }
         case 5u: {
-            let l = pair(v0, v1);
-            let alpha = pair(v2, v3);
+            let l = pair(p0.x, p0.y);
+            let alpha = pair(p1.x, p1.y);
             a = vec4<i32>(l.x, l.x, l.x, alpha.x);
             b = a + vec4<i32>(l.y, l.y, l.y, alpha.y);
         }
         case 6u, 10u: {
-            a = vec4<i32>((v0 * v3) >> 8u, (v1 * v3) >> 8u, (v2 * v3) >> 8u, select(255, v4, fmt == 10u));
-            b = vec4<i32>(v0, v1, v2, select(255, v5, fmt == 10u));
+            let rgb = vec3<i32>(p0, p1.x);
+            let scaled = (rgb * p1.y) >> vec3<u32>(8u);
+            a = vec4<i32>(scaled, select(255, p2.x, fmt == 10u));
+            b = vec4<i32>(rgb, select(255, p2.y, fmt == 10u));
         }
         case 8u, 9u, 12u, 13u: {
-            a = vec4<i32>(v0, v2, v4, select(255, v6, fmt >= 12u));
-            b = vec4<i32>(v1, v3, v5, select(255, v7, fmt >= 12u));
+            a = vec4<i32>(p0.x, p1.x, p2.x, select(255, p3.x, fmt >= 12u));
+            b = vec4<i32>(p0.y, p1.y, p2.y, select(255, p3.y, fmt >= 12u));
             if ((fmt & 1u) == 1u) {
-                let r = pair(v0, v1);
-                let g = pair(v2, v3);
-                let bl = pair(v4, v5);
-                let al = pair(v6, v7);
+                let r = pair(p0.x, p0.y);
+                let g = pair(p1.x, p1.y);
+                let bl = pair(p2.x, p2.y);
+                let al = pair(p3.x, p3.y);
                 a = vec4<i32>(r.x, g.x, bl.x, select(255, al.x, fmt == 13u));
                 b = a + vec4<i32>(r.y, g.y, bl.y, select(0, al.y, fmt == 13u));
             }
@@ -130,8 +160,8 @@ fn endpoints(id: u32, offset: u32, fmt: u32) {
         // Match the CPU error color for HDR endpoints in an LDR texture.
         default: {}
     }
-    lo[id] = vec4<u32>(clamp(a, vec4<i32>(0), vec4<i32>(255)));
-    hi[id] = vec4<u32>(clamp(b, vec4<i32>(0), vec4<i32>(255)));
+    lo[id] = vec4f(clamp(a, vec4<i32>(0), vec4<i32>(255)));
+    hi[id] = vec4f(clamp(b, vec4<i32>(0), vec4<i32>(255)));
 }
 
 // Infill the sparse weight grid with the ASTC fixed-point rounding rules.
@@ -145,9 +175,9 @@ fn infill(gx: u32, gy: u32, x: u32, y: u32, step: u32, plane: u32) -> u32 {
     let fy = v & 15u;
     let d = (fx * fy + 8u) >> 4u;
     let a = 16u + d - fx - fy;
-    let sum = weights[min(i, 63u)] * a + weights[min(i + step, 63u)] * (fx - d)
-        + weights[min(i + gx * step, 63u)] * (fy - d)
-        + weights[min(i + (gx + 1u) * step, 63u)] * d;
+    let sum = weight(i) * a + weight(i + step) * (fx - d)
+        + weight(i + gx * step) * (fy - d)
+        + weight(i + (gx + 1u) * step) * d;
     return (sum + 8u) >> 4u;
 }
 
@@ -191,14 +221,26 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
         count += length;
     }
     if (!solid) {
-        let q = tables.colors[(count / 2u) * 128u + end - start];
-        if (lane < count) {
-            values[lane] = i32(sequence(block, start, end, q, lane));
-        }
-        let rev = reverseBits(block.wzyx);
-        let wq = tables.weights[mode >> 16u];
-        for (var k = lane; k < weight_count; k += 32u) {
-            weights[k] = sequence(rev, 0u, weight_bits, wq, k);
+        // Lanes 0..15 expand up to 64 weights. Lanes 16..20 expand
+        // up to 18 endpoint values from the opposite end of the block.
+        let weight_lane = lane < 16u;
+        let first = (lane & 15u) * 4u;
+        let length = select(count, weight_count, weight_lane);
+        if (first < length) {
+            let color_q = tables.colors[(count / 2u) * 128u + end - start];
+            let weight_q = tables.weights[mode >> 16u];
+            let v = column(select(block, reverseBits(block.wzyx), weight_lane),
+                select(start, 0u, weight_lane), select(end, weight_bits, weight_lane),
+                select(color_q, weight_q, weight_lane), first, length);
+            let col = lane & 3u;
+            switch lane >> 2u {
+                case 0u: { weights0[col] = v; }
+                case 1u: { weights1[col] = v; }
+                case 2u: { weights2[col] = v; }
+                case 3u: { weights3[col] = v; }
+                case 4u: { colors0[col] = v; }
+                default: { colors1[0] = v; }
+            }
         }
     }
     workgroupBarrier();
@@ -226,8 +268,8 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
             }
             var w = vec4<u32>(infill(gx, gy, x, y, dual + 1u, 0u));
             if (dual == 1u) { w[split] = infill(gx, gy, x, y, 2u, 1u); }
-            let qv = (lo[part] * (vec4<u32>(64u) - w) + hi[part] * w) * 257u + vec4<u32>(32u);
-            let c = qv >> vec4<u32>(14u);
+            let sum = vec4<u32>(lo[part]) * (vec4<u32>(64u) - w) + vec4<u32>(hi[part]) * w;
+            let c = (sum * 257u + vec4<u32>(32u)) >> vec4<u32>(14u);
             result = c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
         }
         pixels[coord.y * p.stride + coord.x] = result;

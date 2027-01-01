@@ -13,43 +13,8 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> packets: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
 
-const FACTORS: array<vec4<i32>, 16> = array(
-    vec4<i32>(4, 4, 4, 4), vec4<i32>(2, 6, 2, 6),
-    vec4<i32>(8, 0, 8, 0), vec4<i32>(6, 2, 6, 2),
-    vec4<i32>(2, 2, 6, 6), vec4<i32>(1, 3, 3, 9),
-    vec4<i32>(4, 0, 12, 0), vec4<i32>(3, 1, 9, 3),
-    vec4<i32>(8, 8, 0, 0), vec4<i32>(4, 12, 0, 0),
-    vec4<i32>(16, 0, 0, 0), vec4<i32>(12, 4, 0, 0),
-    vec4<i32>(6, 6, 2, 2), vec4<i32>(3, 9, 1, 3),
-    vec4<i32>(12, 0, 4, 0), vec4<i32>(9, 3, 3, 1),
-);
-
 fn unpack(pixel: u32) -> vec4<i32> {
     return vec4<i32>(i32(pixel & 0xffu), i32((pixel >> 8u) & 0xffu), i32((pixel >> 16u) & 0xffu), i32(pixel >> 24u));
-}
-
-fn spread_bits(value: u32) -> u32 {
-    var result = value & 0x0000ffffu;
-    result = (result | (result << 8u)) & 0x00ff00ffu;
-    result = (result | (result << 4u)) & 0x0f0f0f0fu;
-    result = (result | (result << 2u)) & 0x33333333u;
-    result = (result | (result << 1u)) & 0x55555555u;
-    return result;
-}
-
-fn morton_rect(x: u32, y: u32) -> u32 {
-    let minimum = min(params.blocks_x, params.blocks_y);
-    let mask = minimum - 1u;
-    let low = (spread_bits(x & mask) << 1u) | spread_bits(y & mask);
-    var bits = 0u;
-    var extent = minimum;
-    loop {
-        if (extent <= 1u) { break; }
-        extent >>= 1u;
-        bits += 1u;
-    }
-    let high = select(y >> bits, x >> bits, params.blocks_x > params.blocks_y);
-    return low | (high << (bits * 2u));
 }
 
 // The endpoint pass initialized every odd word. Read only those words
@@ -98,7 +63,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var px = 0u; px < 4u; px += 1u) {
             let x0 = (gid.x + select(0xffffffffu, 0u, px >= 2u)) & mask_x;
             let x1 = (x0 + 1u) & mask_x;
-            let factor = FACTORS[py * 4u + px];
+            let factor = bilinear_factors(px, py);
             let p0 = endpoints(x0, y0);
             let p1 = endpoints(x1, y0);
             let p2 = endpoints(x0, y1);

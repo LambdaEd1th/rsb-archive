@@ -51,7 +51,10 @@ impl Pipelines {
             Kernel::Pvrtc => (
                 &self.pvrtc,
                 "PTX PVRTC decode",
-                include_str!("shaders/decode_pvrtc.wgsl"),
+                concat!(
+                    include_str!("shaders/pvrtc.wgsl"),
+                    include_str!("shaders/decode_pvrtc.wgsl")
+                ),
             ),
             Kernel::Packed => (
                 &self.packed,
@@ -134,12 +137,18 @@ impl EncoderPipelines {
             encode_pvrtc_endpoints: create_pipeline(
                 device,
                 "rsb-archive PVRTC endpoint compute encoder",
-                include_str!("shaders/encode_pvrtc_endpoints.wgsl"),
+                concat!(
+                    include_str!("shaders/pvrtc.wgsl"),
+                    include_str!("shaders/encode_pvrtc_endpoints.wgsl")
+                ),
             ),
             encode_pvrtc_modulation: create_pipeline(
                 device,
                 "rsb-archive PVRTC modulation compute encoder",
-                include_str!("shaders/encode_pvrtc_modulation.wgsl"),
+                concat!(
+                    include_str!("shaders/pvrtc.wgsl"),
+                    include_str!("shaders/encode_pvrtc_modulation.wgsl")
+                ),
             ),
         }
     }
