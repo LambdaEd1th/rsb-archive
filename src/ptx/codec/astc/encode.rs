@@ -1,229 +1,132 @@
-use super::format::{AstcQuality, astc_data_size, validate_block_size};
-use super::pack::pack_gradient_block;
-use super::search::*;
+use super::{
+    format::{AstcQuality, astc_data_size},
+    grid::MAX_PIXELS,
+    pack::solid,
+    search::Search,
+};
 use crate::error::Result;
 use crate::ptx::Rgba8Surface;
 
-/// Encodes canonical RGBA8 pixels as raw ASTC LDR blocks.
-///
-/// The encoder searches single-plane 4x4 weight grids and, for images with a
-/// varying alpha channel, an independent-alpha dual-plane 3x3 grid. Both block
-/// modes are standard ASTC encodings and work with every two-dimensional
-/// footprint.
+/// Encode canonical RGBA8 pixels as raw 2D ASTC LDR blocks.
 pub fn encode_astc_rgba8(
     surface: Rgba8Surface<'_>,
     block_width: u32,
     block_height: u32,
     quality: AstcQuality,
 ) -> Result<Vec<u8>> {
-    validate_block_size(block_width, block_height)?;
-    let mut output = Vec::with_capacity(astc_data_size(
-        surface.width(),
-        surface.height(),
-        block_width,
-        block_height,
-    )?);
-
-    for block_y in 0..surface.height().div_ceil(block_height) {
-        for block_x in 0..surface.width().div_ceil(block_width) {
-            let pixels = read_block(surface, block_x, block_y, block_width, block_height);
-            output.extend_from_slice(&encode_block(&pixels, block_width, block_height, quality));
-        }
+    let size = astc_data_size(surface.width(), surface.height(), block_width, block_height)?;
+    let mut output = vec![0; size];
+    if size == 0 {
+        return Ok(output);
     }
-
+    let encoder = Encoder::new(block_width, block_height, quality);
+    let columns = surface.width().div_ceil(block_width) as usize;
+    for_rows(
+        output.as_chunks_mut::<16>().0,
+        columns,
+        columns,
+        |y, row| -> Result<()> {
+            for (x, block) in row.iter_mut().enumerate() {
+                let left = x as u32 * block_width;
+                let top = y * block_height;
+                *block =
+                    encoder.encode(surface.width() - left, surface.height() - top, |dx, dy| {
+                        surface.pixel(left + dx, top + dy)
+                    });
+            }
+            Ok(())
+        },
+    )?;
     Ok(output)
 }
 
-fn read_block(
-    surface: Rgba8Surface<'_>,
-    block_x: u32,
-    block_y: u32,
-    block_width: u32,
-    block_height: u32,
-) -> Vec<[f32; 4]> {
-    let mut pixels = Vec::with_capacity((block_width * block_height) as usize);
-    for y in 0..block_height {
-        for x in 0..block_width {
-            let source_x = (block_x * block_width + x).min(surface.width().saturating_sub(1));
-            let source_y = (block_y * block_height + y).min(surface.height().saturating_sub(1));
-            let pixel = surface.pixel(source_x, source_y);
-            pixels.push(pixel.map(f32::from));
+/// Native atlases often have large solid areas next to expensive detail.
+/// Hand out independent rows on demand so a blank half does not leave
+/// workers idle. Small edits and Web Workers stay on the calling thread.
+pub(super) fn for_rows<E: Send>(
+    blocks: &mut [[u8; 16]],
+    stride: usize,
+    active_columns: usize,
+    visit: impl Fn(u32, &mut [[u8; 16]]) -> std::result::Result<(), E> + Sync,
+) -> std::result::Result<(), E> {
+    let rows = blocks.chunks_exact_mut(stride).enumerate();
+    #[cfg(not(target_arch = "wasm32"))]
+    if rows.len() > 1 && rows.len() * active_columns >= 1024 {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(rows.len());
+        if threads > 1 {
+            let queue = std::sync::Mutex::new(rows);
+            let run = || {
+                loop {
+                    let next = queue.lock().expect("row iterator lock").next();
+                    let Some((i, row)) = next else {
+                        return Ok(());
+                    };
+                    visit(i as u32, row)?;
+                }
+            };
+            return std::thread::scope(|scope| {
+                let mut jobs = Vec::with_capacity(threads - 1);
+                for _ in 1..threads {
+                    // If the system cannot start another thread, finish the
+                    // remaining rows on the threads already available.
+                    let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, run) else {
+                        break;
+                    };
+                    jobs.push(job);
+                }
+                run()?;
+                for job in jobs {
+                    job.join().expect("ASTC row encoder")?;
+                }
+                Ok(())
+            });
         }
     }
-    pixels
+    #[cfg(target_arch = "wasm32")]
+    let _ = active_columns;
+    for (i, row) in rows {
+        visit(i as u32, row)?;
+    }
+    Ok(())
 }
 
-fn encode_block(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    quality: AstcQuality,
-) -> [u8; 16] {
-    if let Some(color) = constant_color(pixels) {
-        return encode_void_extent(color);
-    }
-
-    let effort = quality.get();
-    let mut directions = vec![range_direction(pixels)];
-    if effort >= 10 {
-        directions.push(principal_direction(pixels, true));
-    }
-    if effort >= 75 {
-        directions.push(principal_direction(pixels, false));
-        directions.push([0.299, 0.587, 0.114, 0.0]);
-        directions.push([0.0, 0.0, 0.0, 1.0]);
-    }
-
-    let mut best = directions
-        .into_iter()
-        .filter_map(|direction| {
-            encode_single_plane_candidate(pixels, block_width, block_height, direction, effort)
-        })
-        .min_by(|left, right| left.error.total_cmp(&right.error))
-        .expect("a non-constant ASTC block has a usable direction");
-
-    if effort >= 35
-        && alpha_varies(pixels)
-        && let Some(dual) = encode_dual_plane_candidate(pixels, block_width, block_height, effort)
-        && dual.error < best.error
-    {
-        best = dual;
-    }
-
-    best.data
+pub(super) struct Encoder {
+    width: u32,
+    height: u32,
+    search: Search,
 }
 
-fn constant_color(pixels: &[[f32; 4]]) -> Option<[u8; 4]> {
-    let first = pixels.first()?;
-    if pixels.iter().all(|pixel| pixel == first) {
-        Some(first.map(|value| value as u8))
-    } else {
-        None
-    }
-}
-
-fn encode_void_extent(color: [u8; 4]) -> [u8; 16] {
-    // Low 12 bits are the LDR void-extent block marker. Setting all four
-    // 13-bit extents to one describes a constant color covering the block.
-    let mut block = 0x0DFCu128 | (((1u128 << 52) - 1) << 12);
-    for (channel, value) in color.into_iter().enumerate() {
-        let unorm16 = u16::from(value) * 0x101;
-        block |= u128::from(unorm16) << (64 + channel * 16);
-    }
-    block.to_le_bytes()
-}
-
-struct EncodedCandidate {
-    data: [u8; 16],
-    error: f64,
-}
-
-fn encode_single_plane_candidate(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    direction: [f32; 4],
-    effort: u8,
-) -> Option<EncodedCandidate> {
-    let direction = normalize(direction)?;
-    let mut endpoints = endpoints_on_axis(pixels, direction);
-    let mut weights = sample_grid_weights(pixels, block_width, block_height, 4, 4, endpoints, None);
-
-    let iterations = match effort {
-        0..=9 => 1,
-        10..=74 => 2,
-        _ => 3,
-    };
-    for iteration in 0..iterations {
-        let texel_weights = infill_weights(&weights, 4, 4, block_width, block_height);
-        endpoints = solve_endpoints(pixels, &texel_weights, endpoints, 0..4);
-        if effort >= 10 || iteration > 0 {
-            optimize_single_weights(pixels, block_width, block_height, &mut weights, endpoints);
+impl Encoder {
+    pub fn new(width: u32, height: u32, quality: AstcQuality) -> Self {
+        Self {
+            width,
+            height,
+            search: Search::new(width, height, quality),
         }
     }
 
-    let (endpoints, weights, _) = quantize_and_order_endpoints(endpoints, weights);
-    let error = single_plane_error(pixels, block_width, block_height, &weights, endpoints);
-    Some(EncodedCandidate {
-        data: pack_gradient_block(0x042, endpoints, &weights, None),
-        error,
-    })
-}
-
-fn encode_dual_plane_candidate(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    effort: u8,
-) -> Option<EncodedCandidate> {
-    let rgb_direction = normalize(principal_direction(pixels, false))?;
-    let mut endpoints = endpoints_on_axis(pixels, rgb_direction);
-    let min_alpha = pixels
-        .iter()
-        .map(|pixel| pixel[3])
-        .fold(f32::INFINITY, f32::min);
-    let max_alpha = pixels
-        .iter()
-        .map(|pixel| pixel[3])
-        .fold(f32::NEG_INFINITY, f32::max);
-    endpoints[0][3] = min_alpha;
-    endpoints[1][3] = max_alpha;
-
-    let mut rgb_weights = sample_grid_weights(
-        pixels,
-        block_width,
-        block_height,
-        3,
-        3,
-        endpoints,
-        Some(0..3),
-    );
-    let mut alpha_weights = sample_grid_weights(
-        pixels,
-        block_width,
-        block_height,
-        3,
-        3,
-        endpoints,
-        Some(3..4),
-    );
-
-    let iterations = match effort {
-        0..=74 => 1,
-        75..=94 => 2,
-        _ => 3,
-    };
-    for _ in 0..iterations {
-        let rgb_texel = infill_weights(&rgb_weights, 3, 3, block_width, block_height);
-        let alpha_texel = infill_weights(&alpha_weights, 3, 3, block_width, block_height);
-        endpoints = solve_endpoints(pixels, &rgb_texel, endpoints, 0..3);
-        endpoints = solve_endpoints(pixels, &alpha_texel, endpoints, 3..4);
-        optimize_dual_weights(
-            pixels,
-            block_width,
-            block_height,
-            &mut rgb_weights,
-            &mut alpha_weights,
-            endpoints,
-        );
+    pub fn encode(
+        &self,
+        remaining_width: u32,
+        remaining_height: u32,
+        mut pixel: impl FnMut(u32, u32) -> [u8; 4],
+    ) -> [u8; 16] {
+        let w = remaining_width.min(self.width);
+        let h = remaining_height.min(self.height);
+        let mut block = [[0; 4]; MAX_PIXELS];
+        let mut n = 0;
+        for y in 0..self.height {
+            for x in 0..self.width {
+                block[n] = pixel(x.min(w - 1), y.min(h - 1));
+                n += 1;
+            }
+        }
+        if block[1..n].iter().all(|&p| p == block[0]) {
+            return solid(block[0]);
+        }
+        self.search.encode(&block[..n], w as usize, h as usize)
     }
-
-    let (endpoints, rgb_weights, reversed) = quantize_and_order_endpoints(endpoints, rgb_weights);
-    if reversed {
-        // `quantize_and_order_endpoints` already reversed the RGB grid. Keep
-        // the independently encoded alpha grid on the same endpoint order.
-        invert_weights(&mut alpha_weights);
-    }
-    let error = dual_plane_error(
-        pixels,
-        block_width,
-        block_height,
-        &rgb_weights,
-        &alpha_weights,
-        endpoints,
-    );
-    Some(EncodedCandidate {
-        data: pack_gradient_block(0x5AE, endpoints, &rgb_weights, Some(&alpha_weights)),
-        error,
-    })
 }

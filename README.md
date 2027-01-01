@@ -53,8 +53,9 @@ rsb-archive = {
 
 The `rsb_archive::ptx::gpu` module provides:
 
-- Direct ASTC and ETC1 sampling when the device was created with the matching
-  WGPU compressed-texture feature.
+- Direct ASTC and ETC1 sampling for block-aligned images on devices with
+  the matching WGPU feature. Other sizes use decoded uploads at their
+  original dimensions.
 - Portable WGSL ETC1 and PVRTC decoding to render-ready RGBA textures,
   including PVRTC+A8, ETC1+A8, ETC1 with compressed alpha, and ETC1 palette
   alpha payloads.
@@ -69,8 +70,9 @@ Use `supported_optional_features(&adapter)` when requesting the WGPU device.
 CPU and compute ETC1 encoders score both block splits and the individual
 and differential modes with the same integer error metric. PVRTC1 4bpp
 decoders interpolate the RGB555 and A4 endpoints before expanding to RGBA8.
-The compute ASTC encoder uses a void-extent color per block for previews.
-Use `PtxEncoder` for quality-oriented ASTC exports.
+The compute ASTC encoder fits two color endpoints and a single weight
+plane for previews. Only solid blocks use a constant color. Use `PtxEncoder`
+for quality-oriented ASTC exports.
 
 CPU and GPU APIs use the same resolved `PtxFormat`. `Etc1A8` represents an
 uncompressed A8 plane, while `Etc1CompressedAlpha` represents a second ETC1
@@ -400,9 +402,29 @@ fn encode(image: &RgbaImage) -> rsb_archive::Result<Vec<u8>> {
 }
 ```
 
-`AstcQuality` controls the search effort of the pure Rust encoder. It retains
-the `0..=100` range used by Twinning, but does not promise byte-identical output
-or identical preset behavior to Arm `astcenc`.
+The CPU codec supports all 14 two-dimensional LDR footprints. Decoding
+uses linear UNORM8 interpolation. Encoding searches weight grids, color
+endpoint formats, separate weight planes and up to four partitions.
+Large native images use independent block rows. WebAssembly uses the same
+encoder on the calling thread.
+
+`AstcQuality` accepts the `0..=100` range used by Twinning. The six presets
+expand the search from `FASTEST` to `EXHAUSTIVE`. The default is `MEDIUM`.
+Simple blocks can produce identical bytes at several presets.
+
+## Replace an ASTC sprite
+
+Pass a parsed atlas and the top-left pixel coordinates. The returned PTX
+keeps all non-intersecting blocks and unchanged decoded blocks byte-for-byte.
+Only pixels sharing a modified block can incur additional compression loss.
+
+```rust,no_run
+use rsb_archive::{AstcQuality, PtxEncoder, PtxPayload, PtxResult, Rgba8Surface};
+
+fn replace(atlas: &PtxPayload<'_>, sprite: Rgba8Surface<'_>) -> PtxResult<Vec<u8>> {
+    PtxEncoder::replace_astc_region(atlas, 10, 15, sprite, AstcQuality::MEDIUM)
+}
+```
 
 ## Encode a PVRTC PTX payload
 

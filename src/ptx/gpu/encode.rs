@@ -74,7 +74,7 @@ impl PtxGpuCodec {
                     block_width,
                     block_height,
                     0,
-                    u32::from(options.include_alpha),
+                    crate::ptx::codec::astc::preview_modes(block_width, block_height),
                 );
                 dispatch_block(
                     &self.device,

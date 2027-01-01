@@ -1,418 +1,436 @@
-pub(super) fn range_direction(pixels: &[[f32; 4]]) -> [f32; 4] {
-    let mut minimum = [f32::INFINITY; 4];
-    let mut maximum = [f32::NEG_INFINITY; 4];
-    for pixel in pixels {
-        for (channel, &source) in pixel.iter().enumerate() {
-            minimum[channel] = minimum[channel].min(source);
-            maximum[channel] = maximum[channel].max(source);
-        }
-    }
-    std::array::from_fn(|channel| maximum[channel] - minimum[channel])
+use super::{
+    AstcQuality,
+    decoder_core::interpolate,
+    fit::{self, Field, Infilled, Lines, Pixel},
+    grid::{self, Grid, MAX_PIXELS, MAX_WEIGHTS, Mode, Weights},
+    pack::{Endpoints, Format, Formats, Layout},
+    partition::{self, Partition},
+    sequence::Quant,
+};
+
+/// Higher presets keep the same candidate ordering and expand the search.
+/// Each refinement competes with the original quantized fit.
+#[derive(Clone, Copy)]
+struct Budget {
+    modes: usize,
+    alternatives: usize,
+    planes: usize,
+    partitions: [usize; 3],
+    refinements: usize,
 }
 
-pub(super) fn principal_direction(pixels: &[[f32; 4]], include_alpha: bool) -> [f32; 4] {
-    let mut mean = [0.0; 4];
-    for pixel in pixels {
-        for (channel, &source) in pixel.iter().enumerate() {
-            mean[channel] += source;
-        }
-    }
-    for channel in &mut mean {
-        *channel /= pixels.len() as f32;
-    }
-
-    let mut covariance = [[0.0; 4]; 4];
-    let channels = if include_alpha { 4 } else { 3 };
-    for pixel in pixels {
-        for row in 0..channels {
-            for column in 0..channels {
-                covariance[row][column] +=
-                    (pixel[row] - mean[row]) * (pixel[column] - mean[column]);
-            }
-        }
-    }
-
-    let mut direction = range_direction(pixels);
-    if !include_alpha {
-        direction[3] = 0.0;
-    }
-    if normalize(direction).is_none() {
-        direction = [1.0, 1.0, 1.0, if include_alpha { 1.0 } else { 0.0 }];
-    }
-    for _ in 0..8 {
-        let next = std::array::from_fn(|row| {
-            (0..channels)
-                .map(|column| covariance[row][column] * direction[column])
-                .sum()
-        });
-        let Some(normalized) = normalize(next) else {
-            break;
+impl Budget {
+    fn new(quality: AstcQuality) -> Self {
+        let (modes, alternatives, planes, partitions, refinements) = match quality.get() {
+            0..=9 => (1, 0, 0, [0, 0, 0], 0),
+            10..=34 => (3, 1, 1, [0, 0, 0], 1),
+            35..=74 => (7, 3, 2, [3, 2, 1], 2),
+            75..=98 => (10, 4, 3, [5, 2, 1], 3),
+            99 => (16, 6, 4, [10, 5, 2], 4),
+            _ => (32, 10, 4, [24, 12, 6], 6),
         };
-        direction = normalized;
-    }
-    direction
-}
-
-pub(super) fn normalize(mut vector: [f32; 4]) -> Option<[f32; 4]> {
-    let length = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if length <= 1e-5 {
-        return None;
-    }
-    for value in &mut vector {
-        *value /= length;
-    }
-    Some(vector)
-}
-
-pub(super) fn endpoints_on_axis(pixels: &[[f32; 4]], direction: [f32; 4]) -> [[f32; 4]; 2] {
-    let mut mean = [0.0; 4];
-    for pixel in pixels {
-        for channel in 0..4 {
-            mean[channel] += pixel[channel];
+        Self {
+            modes,
+            alternatives,
+            planes,
+            partitions,
+            refinements,
         }
     }
-    for channel in &mut mean {
-        *channel /= pixels.len() as f32;
-    }
-
-    let mut minimum = f32::INFINITY;
-    let mut maximum = f32::NEG_INFINITY;
-    for pixel in pixels {
-        let projection = dot(subtract(*pixel, mean), direction);
-        minimum = minimum.min(projection);
-        maximum = maximum.max(projection);
-    }
-
-    [
-        std::array::from_fn(|channel| {
-            (mean[channel] + minimum * direction[channel]).clamp(0.0, 255.0)
-        }),
-        std::array::from_fn(|channel| {
-            (mean[channel] + maximum * direction[channel]).clamp(0.0, 255.0)
-        }),
-    ]
 }
 
-pub(super) fn sample_grid_weights(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    grid_width: u32,
-    grid_height: u32,
-    endpoints: [[f32; 4]; 2],
-    channels: Option<std::ops::Range<usize>>,
-) -> Vec<u8> {
-    let channels = channels.unwrap_or(0..4);
-    let mut result = Vec::with_capacity((grid_width * grid_height) as usize);
-    for grid_y in 0..grid_height {
-        for grid_x in 0..grid_width {
-            let x = (grid_x * (block_width - 1) + (grid_width - 1) / 2) / (grid_width - 1);
-            let y = (grid_y * (block_height - 1) + (grid_height - 1) / 2) / (grid_height - 1);
-            let pixel = pixels[(y * block_width + x) as usize];
-            result.push(closest_weight(pixel, endpoints, channels.clone()));
-        }
-    }
-    result
+pub(super) struct Search {
+    width: u32,
+    height: u32,
+    grids: &'static [Grid],
+    budget: Budget,
 }
 
-pub(super) fn closest_weight(
-    pixel: [f32; 4],
-    endpoints: [[f32; 4]; 2],
-    channels: std::ops::Range<usize>,
-) -> u8 {
-    let mut best = (f64::INFINITY, 0);
-    for encoded in 0..=3 {
-        let weight = f32::from(unquantized_weight(encoded)) / 64.0;
-        let error = channels
-            .clone()
-            .map(|channel| {
-                let value = endpoints[0][channel] * (1.0 - weight) + endpoints[1][channel] * weight;
-                let difference = pixel[channel] - value;
-                f64::from(difference * difference)
-            })
-            .sum();
-        if error < best.0 {
-            best = (error, encoded);
-        }
-    }
-    best.1
+struct Block<'a> {
+    source: &'a [[u8; 4]],
+    valid_width: usize,
+    stride: usize,
+    pixels: &'a [Pixel],
+    opaque: bool,
+    grey: bool,
 }
 
-pub(super) fn solve_endpoints(
-    pixels: &[[f32; 4]],
-    weights: &[u8],
-    mut endpoints: [[f32; 4]; 2],
-    channels: std::ops::Range<usize>,
-) -> [[f32; 4]; 2] {
-    let mut aa = 0.0;
-    let mut ab = 0.0;
-    let mut bb = 0.0;
-    for &weight in weights {
-        let b = f32::from(weight) / 64.0;
-        let a = 1.0 - b;
-        aa += a * a;
-        ab += a * b;
-        bb += b * b;
-    }
-    let determinant = aa * bb - ab * ab;
-    if determinant.abs() <= 1e-5 {
-        return endpoints;
+impl Block<'_> {
+    fn format(&self) -> Format {
+        match (self.grey, self.opaque) {
+            (true, true) => Format::Luminance,
+            (true, false) => Format::LuminanceAlpha,
+            (false, true) => Format::Rgb,
+            (false, false) => Format::Rgba,
+        }
     }
 
-    for channel in channels {
-        let mut ap = 0.0;
-        let mut bp = 0.0;
-        for (pixel, &weight) in pixels.iter().zip(weights) {
-            let b = f32::from(weight) / 64.0;
-            let a = 1.0 - b;
-            ap += a * pixel[channel];
-            bp += b * pixel[channel];
+    fn scale_format(&self) -> Format {
+        if self.opaque {
+            Format::RgbScale
+        } else {
+            Format::RgbScaleAlpha
         }
-        endpoints[0][channel] = ((ap * bb - bp * ab) / determinant).clamp(0.0, 255.0);
-        endpoints[1][channel] = ((bp * aa - ap * ab) / determinant).clamp(0.0, 255.0);
     }
-    endpoints
 }
 
-pub(super) fn optimize_single_weights(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    weights: &mut [u8],
-    endpoints: [[f32; 4]; 2],
-) {
-    if block_width == 4 && block_height == 4 {
-        for (weight, &pixel) in weights.iter_mut().zip(pixels) {
-            *weight = closest_weight(pixel, endpoints, 0..4);
-        }
-        return;
+struct Best {
+    error: u64,
+    data: [u8; 16],
+}
+
+#[derive(Clone, Copy)]
+struct Choice {
+    cost: f32,
+    grid: &'static Grid,
+    mode: &'static Mode,
+    colors: &'static Quant,
+}
+
+struct Shortlist {
+    format: Formats,
+    limit: usize,
+    choices: [Option<Choice>; 32],
+}
+
+impl Shortlist {
+    fn cutoff(&self) -> f32 {
+        self.choices[self.limit - 1].map_or(f32::INFINITY, |v| v.cost)
     }
 
-    for index in 0..weights.len() {
-        let original = weights[index];
-        let mut best = (f64::INFINITY, original);
-        for candidate in 0..=3 {
-            weights[index] = candidate;
-            let error =
-                single_plane_error_f32(pixels, block_width, block_height, weights, endpoints);
-            if error < best.0 {
-                best = (error, candidate);
+    fn add(&mut self, choice: Choice) {
+        let pos = self.choices[..self.limit]
+            .partition_point(|c| c.is_some_and(|v| v.cost <= choice.cost));
+        self.choices.copy_within(pos..self.limit - 1, pos + 1);
+        self.choices[pos] = Some(choice);
+    }
+}
+
+struct Model<'a> {
+    part: &'a Partition,
+    split: Option<usize>,
+    lines: Lines,
+}
+
+impl Model<'_> {
+    fn fields(&self, pixels: &[Pixel]) -> (Field, [f32; 2]) {
+        let mut field = [[0.0; MAX_PIXELS]; 2];
+        fit::project(pixels, self.part, self.split, &self.lines, &mut field);
+        let mut scale = [0.0; 2];
+        for &[a, b] in &self.lines[..self.part.count] {
+            for c in 0..4 {
+                let plane = usize::from(self.split == Some(c));
+                let diff = b[c] - a[c];
+                scale[plane] += diff * diff;
             }
         }
-        weights[index] = best.1;
+        (field, scale.map(|s| s / (4096.0 * self.part.count as f32)))
     }
 }
 
-pub(super) fn optimize_dual_weights(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    rgb_weights: &mut [u8],
-    alpha_weights: &mut [u8],
-    endpoints: [[f32; 4]; 2],
-) {
-    for plane in 0..2 {
-        let length = rgb_weights.len();
-        for index in 0..length {
-            let original = if plane == 0 {
-                rgb_weights[index]
-            } else {
-                alpha_weights[index]
-            };
-            let mut best = (f64::INFINITY, original);
-            for candidate in 0..=3 {
-                if plane == 0 {
-                    rgb_weights[index] = candidate;
+impl Search {
+    pub fn new(width: u32, height: u32, quality: AstcQuality) -> Self {
+        Self {
+            width,
+            height,
+            grids: grid::grids(width, height),
+            budget: Budget::new(quality),
+        }
+    }
+
+    pub fn encode(&self, source: &[[u8; 4]], valid_width: usize, valid_height: usize) -> [u8; 16] {
+        let mut pixels = [[0.0; 4]; MAX_PIXELS];
+        let mut opaque = true;
+        let mut grey = true;
+        let mut varies = [false; 4];
+        for (i, &p) in source.iter().enumerate() {
+            pixels[i] = p.map(f32::from);
+            opaque &= p[3] == 255;
+            grey &= p[0] == p[1] && p[1] == p[2];
+            for c in 0..4 {
+                varies[c] |= p[c] != source[0][c];
+            }
+        }
+        let pixels = &pixels[..source.len()];
+        let block = Block {
+            // Replicated padding participates in grid fitting but must not
+            // outweigh real texels when comparing competing encodings.
+            source: &source[..valid_height * self.width as usize],
+            valid_width,
+            stride: self.width as usize,
+            pixels,
+            opaque,
+            grey,
+        };
+        let mut best = Best {
+            error: u64::MAX,
+            data: [0; 16],
+        };
+        let single = &Partition::SINGLE;
+        let model = self.model(&block, single, None, self.budget.modes, &mut best);
+        debug_assert_ne!(best.error, u64::MAX);
+        if best.error == 0 || self.budget.alternatives == 0 {
+            return best.data;
+        }
+
+        // Try independent channels in descending order of residual energy.
+        let [a, b] = model.lines[0];
+        let axis: Pixel = std::array::from_fn(|i| b[i] - a[i]);
+        let inverse = 1.0 / fit::dot(axis, axis).max(1e-6);
+        let mut residual = [0.0; 4];
+        for &p in pixels {
+            let d: Pixel = std::array::from_fn(|i| p[i] - a[i]);
+            let t = fit::dot(d, axis) * inverse;
+            for c in 0..4 {
+                let r = d[c] - t * axis[c];
+                residual[c] += r * r;
+            }
+        }
+        let mut channels = [3, 0, 1, 2];
+        channels.sort_by(|&l, &r| residual[r].total_cmp(&residual[l]));
+        for c in channels
+            .into_iter()
+            .filter(|&c| varies[c])
+            .take(self.budget.planes)
+        {
+            if residual[c] < 0.01 {
+                continue;
+            }
+            self.model(&block, single, Some(c), self.budget.alternatives, &mut best);
+            if best.error == 0 {
+                return best.data;
+            }
+        }
+
+        for (i, &limit) in self.budget.partitions.iter().enumerate() {
+            let count = i + 2;
+            if limit == 0 || (count == 4 && !grey && !opaque) {
+                continue;
+            }
+            for part in partition::candidates(self.width, self.height, pixels, count, limit) {
+                self.model(&block, &part, None, self.budget.alternatives, &mut best);
+                if best.error == 0 {
+                    return best.data;
+                }
+            }
+        }
+        best.data
+    }
+
+    fn model<'a>(
+        &self,
+        block: &Block<'_>,
+        part: &'a Partition,
+        split: Option<usize>,
+        limit: usize,
+        best: &mut Best,
+    ) -> Model<'a> {
+        let mut lines = fit::principal_lines(block.pixels, part, split);
+        for pair in &mut lines[..part.count] {
+            if pair[0][..3].iter().sum::<f32>() > pair[1][..3].iter().sum::<f32>() {
+                pair.swap(0, 1);
+            }
+        }
+        let model = Model { part, split, lines };
+        let main = Formats::shared(block.format(), part.count);
+        let alternate = Formats::shared(block.scale_format(), part.count);
+        let adaptive = if part.count > 1 {
+            Formats::adaptive(&lines, part.count)
+        } else {
+            main
+        };
+        let mut formats = [Some(main), None, None];
+        if !block.grey && self.budget.alternatives != 0 && split.is_none() {
+            formats[1] = Some(alternate);
+        }
+        if !formats.contains(&Some(adaptive)) {
+            formats[2] = Some(adaptive);
+        }
+        let mut plans = formats.map(|format| {
+            format.filter(|f| f.values <= 18).map(|format| Shortlist {
+                format,
+                limit: if format == main {
+                    limit
                 } else {
-                    alpha_weights[index] = candidate;
+                    self.budget.alternatives.min(limit)
+                },
+                choices: [None; 32],
+            })
+        });
+        self.rank(&model, block.pixels, &mut plans);
+        for plan in plans.iter().flatten() {
+            let format = plan.format;
+            let deltas = format.deltas(&lines, part.count);
+            for choice in plan.choices[..plan.limit].iter().flatten() {
+                let layout = Layout {
+                    mode: choice.mode,
+                    colors: choice.colors,
+                    format,
+                    split,
+                };
+                self.refine(block, &model, choice.grid, &layout, best);
+                if best.error != 0
+                    && choice.colors.levels < 256
+                    && let Some(format) = deltas
+                {
+                    self.refine(
+                        block,
+                        &model,
+                        choice.grid,
+                        &Layout { format, ..layout },
+                        best,
+                    );
                 }
-                let error = dual_plane_error_f32(
-                    pixels,
-                    block_width,
-                    block_height,
-                    rgb_weights,
-                    alpha_weights,
-                    endpoints,
-                );
-                if error < best.0 {
-                    best = (error, candidate);
+                if best.error == 0 {
+                    return model;
                 }
             }
-            if plane == 0 {
-                rgb_weights[index] = best.1;
-            } else {
-                alpha_weights[index] = best.1;
+        }
+        model
+    }
+
+    /// Reuse each grid projection and weight-error estimate across all
+    /// endpoint formats. Only shortlisted combinations get the full fit.
+    fn rank(&self, model: &Model<'_>, pixels: &[Pixel], plans: &mut [Option<Shortlist>]) {
+        let (ideal, scale) = model.fields(pixels);
+        let len = pixels.len();
+        let dual = model.split.is_some();
+        let planes = 1 + usize::from(dual);
+        let available = if model.part.count == 1 { 111 } else { 99 } - 2 * u32::from(dual);
+        let mut projected = [[0.0; MAX_WEIGHTS]; 2];
+        for grid in self.grids {
+            if grid.len() * planes > MAX_WEIGHTS {
+                continue;
+            }
+            let mut spatial = 0.0;
+            for p in 0..planes {
+                spatial += grid.project(&ideal[p][..len], &mut projected[p]) * scale[p];
+            }
+            if plans.iter().flatten().all(|plan| spatial >= plan.cutoff()) {
+                continue;
+            }
+            for mode in &grid.modes {
+                if mode.dual != dual {
+                    continue;
+                }
+                let mut weight_cost = None;
+                for plan in plans.iter_mut().flatten() {
+                    let format = plan.format;
+                    let Some(bits) = available.checked_sub(mode.bits + format.extra) else {
+                        continue;
+                    };
+                    let Some(colors) = Quant::colors(format.values, bits) else {
+                        continue;
+                    };
+                    let step = 255.0 / (colors.levels - 1) as f32;
+                    let cost = spatial + (step * step - 1.0) * len as f32 * 0.16;
+                    if cost >= plan.cutoff() {
+                        continue;
+                    }
+                    let loss = weight_cost.get_or_insert_with(|| {
+                        let mut total = 0.0;
+                        for plane in 0..planes {
+                            let mut sum = 0.0;
+                            for &v in &projected[plane][..grid.len()] {
+                                let diff = v - f32::from(mode.quant.nearest(v.round() as u8));
+                                sum += diff * diff;
+                            }
+                            total += scale[plane] * sum * len as f32 / grid.len() as f32;
+                        }
+                        total
+                    });
+                    let cost = cost + *loss;
+                    if cost < plan.cutoff() {
+                        plan.add(Choice {
+                            grid,
+                            mode,
+                            colors,
+                            cost,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn refine(
+        &self,
+        block: &Block<'_>,
+        model: &Model<'_>,
+        grid: &Grid,
+        layout: &Layout<'_>,
+        best: &mut Best,
+    ) {
+        let part = model.part;
+        let split = model.split;
+        let n = block.pixels.len();
+        let mut lines = model.lines;
+        let mut previous = None;
+        let mut field: Field = [[0.0; MAX_PIXELS]; 2];
+        let mut weights: [Weights; 2] = [[0; MAX_WEIGHTS]; 2];
+        let mut infilled: Infilled = [[0; MAX_PIXELS]; 2];
+        for round in 0..=self.budget.refinements {
+            let endpoints = Endpoints::new(&lines, part.count, layout.format, layout.colors);
+            if previous == Some(endpoints.decoded) {
+                break;
+            }
+            previous = Some(endpoints.decoded);
+            lines = endpoints.lines();
+            fit::project(block.pixels, part, split, &lines, &mut field);
+            let mut projected = [0.0; MAX_WEIGHTS];
+            for plane in 0..=usize::from(split.is_some()) {
+                grid.project(&field[plane][..n], &mut projected);
+                for (w, &value) in weights[plane][..grid.len()].iter_mut().zip(&projected) {
+                    *w = layout.mode.quant.nearest(value.round() as u8);
+                }
+                grid.infill(&weights[plane], &mut infilled[plane][..n]);
+            }
+            let error = score(block, part, split, &endpoints, &infilled, best.error);
+            if error < best.error {
+                best.error = error;
+                best.data = layout.pack(part, &endpoints, &weights, grid.len());
+                if error == 0 {
+                    return;
+                }
+            }
+            if round < self.budget.refinements {
+                fit::refit(block.pixels, part, split, &infilled, &mut lines);
             }
         }
     }
 }
 
-pub(super) fn quantize_and_order_endpoints(
-    endpoints: [[f32; 4]; 2],
-    mut weights: Vec<u8>,
-) -> ([[u8; 4]; 2], Vec<u8>, bool) {
-    let mut quantized =
-        endpoints.map(|endpoint| endpoint.map(|value| value.round().clamp(0.0, 255.0) as u8));
-    let reversed = rgb_sum(quantized[1]) < rgb_sum(quantized[0]);
-    if reversed {
-        quantized.swap(0, 1);
-        invert_weights(&mut weights);
-    }
-    (quantized, weights, reversed)
-}
-
-pub(super) fn invert_weights(weights: &mut [u8]) {
-    for weight in weights {
-        *weight = 3 - *weight;
-    }
-}
-
-pub(super) fn rgb_sum(color: [u8; 4]) -> u16 {
-    u16::from(color[0]) + u16::from(color[1]) + u16::from(color[2])
-}
-
-pub(super) fn infill_weights(
-    grid: &[u8],
-    grid_width: u32,
-    grid_height: u32,
-    block_width: u32,
-    block_height: u32,
-) -> Vec<u8> {
-    let source: Vec<u32> = grid
-        .iter()
-        .map(|&weight| u32::from(unquantized_weight(weight)))
-        .collect();
-    let mut output = vec![0; (block_width * block_height) as usize];
-    let ds = (1024 + block_width / 2) / (block_width - 1);
-    let dt = (1024 + block_height / 2) / (block_height - 1);
-
-    for y in 0..block_height {
-        for x in 0..block_width {
-            let gs = (ds * x * (grid_width - 1) + 32) >> 6;
-            let gt = (dt * y * (grid_height - 1) + 32) >> 6;
-            let grid_x = gs >> 4;
-            let grid_y = gt >> 4;
-            let fraction_x = gs & 0xF;
-            let fraction_y = gt & 0xF;
-
-            let w11 = (fraction_x * fraction_y + 8) >> 4;
-            let w10 = fraction_y - w11;
-            let w01 = fraction_x - w11;
-            let w00 = 16 + w11 - fraction_x - fraction_y;
-            let base = grid_x + grid_y * grid_width;
-            let get = |offset_x: u32, offset_y: u32| {
-                let index = base + offset_x + offset_y * grid_width;
-                source.get(index as usize).copied().unwrap_or(0)
-            };
-            output[(y * block_width + x) as usize] =
-                ((get(0, 0) * w00 + get(1, 0) * w01 + get(0, 1) * w10 + get(1, 1) * w11 + 8) >> 4)
-                    as u8;
+fn score(
+    block: &Block<'_>,
+    part: &Partition,
+    split: Option<usize>,
+    endpoints: &Endpoints,
+    weights: &Infilled,
+    cutoff: u64,
+) -> u64 {
+    let mut error = 0;
+    let planes: [usize; 4] = std::array::from_fn(|c| usize::from(Some(c) == split));
+    for (i, p) in block.source.iter().enumerate() {
+        if block.valid_width != block.stride && i % block.stride >= block.valid_width {
+            continue;
         }
-    }
-    output
-}
-
-const fn unquantized_weight(weight: u8) -> u8 {
-    [0, 21, 43, 64][weight as usize]
-}
-
-pub(super) fn single_plane_error(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    weights: &[u8],
-    endpoints: [[u8; 4]; 2],
-) -> f64 {
-    single_plane_error_f32(
-        pixels,
-        block_width,
-        block_height,
-        weights,
-        endpoints.map(|endpoint| endpoint.map(f32::from)),
-    )
-}
-
-pub(super) fn single_plane_error_f32(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    weights: &[u8],
-    endpoints: [[f32; 4]; 2],
-) -> f64 {
-    let texel_weights = infill_weights(weights, 4, 4, block_width, block_height);
-    reconstruction_error(pixels, &texel_weights, &texel_weights, endpoints)
-}
-
-pub(super) fn dual_plane_error(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    rgb_weights: &[u8],
-    alpha_weights: &[u8],
-    endpoints: [[u8; 4]; 2],
-) -> f64 {
-    dual_plane_error_f32(
-        pixels,
-        block_width,
-        block_height,
-        rgb_weights,
-        alpha_weights,
-        endpoints.map(|endpoint| endpoint.map(f32::from)),
-    )
-}
-
-pub(super) fn dual_plane_error_f32(
-    pixels: &[[f32; 4]],
-    block_width: u32,
-    block_height: u32,
-    rgb_weights: &[u8],
-    alpha_weights: &[u8],
-    endpoints: [[f32; 4]; 2],
-) -> f64 {
-    let rgb = infill_weights(rgb_weights, 3, 3, block_width, block_height);
-    let alpha = infill_weights(alpha_weights, 3, 3, block_width, block_height);
-    reconstruction_error(pixels, &rgb, &alpha, endpoints)
-}
-
-pub(super) fn reconstruction_error(
-    pixels: &[[f32; 4]],
-    rgb_weights: &[u8],
-    alpha_weights: &[u8],
-    endpoints: [[f32; 4]; 2],
-) -> f64 {
-    let mut error = 0.0;
-    for ((pixel, &rgb_weight), &alpha_weight) in pixels.iter().zip(rgb_weights).zip(alpha_weights) {
-        let alpha_scale = 0.25 + 0.75 * (pixel[3] / 255.0).powi(2);
-        for (channel, &source) in pixel.iter().enumerate() {
-            let weight = if channel == 3 {
-                alpha_weight
+        let [a, b] = endpoints.decoded[part.at(i)];
+        let mut rgb = 0;
+        let mut alpha = 0;
+        for c in 0..4 {
+            let v = interpolate(a[c], b[c], u32::from(weights[planes[c]][i]));
+            let d = i32::from(p[c]) - i32::from(v);
+            if c < 3 {
+                rgb += d * d;
             } else {
-                rgb_weight
-            };
-            let weight = f32::from(weight) / 64.0;
-            let reconstructed =
-                endpoints[0][channel] * (1.0 - weight) + endpoints[1][channel] * weight;
-            let difference = f64::from(source - reconstructed);
-            let importance = if channel == 3 {
-                1.5
-            } else {
-                f64::from(alpha_scale)
-            };
-            error += difference * difference * importance;
+                alpha = d * d;
+            }
+        }
+        // Retain hidden RGB while favoring visible colors and alpha edges.
+        error += ((64 + i32::from(p[3])) * rgb + 384 * alpha) as u64;
+        if error >= cutoff {
+            break;
         }
     }
     error
-}
-
-pub(super) fn alpha_varies(pixels: &[[f32; 4]]) -> bool {
-    let first = pixels[0][3];
-    pixels.iter().any(|pixel| (pixel[3] - first).abs() >= 1.0)
-}
-
-pub(super) fn subtract(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
-    std::array::from_fn(|channel| left[channel] - right[channel])
-}
-
-pub(super) fn dot(left: [f32; 4], right: [f32; 4]) -> f32 {
-    (0..4).map(|channel| left[channel] * right[channel]).sum()
 }

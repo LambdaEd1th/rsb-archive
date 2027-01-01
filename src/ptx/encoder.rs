@@ -103,6 +103,19 @@ impl PtxEncoder {
         super::codec::etc1::replace_region(payload, x, y, replacement)
     }
 
+    /// Replace an ASTC region in a complete PTX payload. Blocks outside the
+    /// region and blocks whose decoded pixels are unchanged stay byte-exact.
+    /// Pixels sharing a changed block can incur another generation of loss.
+    pub fn replace_astc_region(
+        payload: &PtxPayload<'_>,
+        x: u32,
+        y: u32,
+        replacement: Rgba8Surface<'_>,
+        quality: AstcQuality,
+    ) -> Result<Vec<u8>> {
+        super::codec::astc::replace_region(payload, x, y, replacement, quality)
+    }
+
     /// Encodes canonical RGBA8 pixels as ASTC without an intermediate image copy.
     pub fn encode_astc_rgba8(
         surface: Rgba8Surface<'_>,

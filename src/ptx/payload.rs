@@ -189,6 +189,24 @@ impl<'a> PtxPayload<'a> {
         self.descriptor
     }
 
+    pub(crate) fn validate_region(&self, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
+        if width == 0
+            || height == 0
+            || x.checked_add(width)
+                .is_none_or(|right| right > self.descriptor.width)
+            || y.checked_add(height)
+                .is_none_or(|bottom| bottom > self.descriptor.height)
+        {
+            return Err(PtxError::InvalidRegion {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+        Ok(())
+    }
+
     pub fn layout(&self) -> &PtxPayloadLayout {
         &self.layout
     }

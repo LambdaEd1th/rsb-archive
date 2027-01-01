@@ -19,14 +19,18 @@ impl PtxGpuCodec {
             PtxDescriptor::new(descriptor.width, descriptor.height, descriptor.format)?;
         let payload = PtxPayload::parse(descriptor.data, ptx_descriptor)?;
 
+        // Compressed textures require whole blocks on both axes. Preserve
+        // the logical size and UV range through a decoded upload on the edges.
         match descriptor.format {
             PtxFormat::Astc {
                 block_width,
                 block_height,
-            } if self
-                .device
-                .features()
-                .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) =>
+            } if descriptor.width.is_multiple_of(block_width)
+                && descriptor.height.is_multiple_of(block_height)
+                && self
+                    .device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) =>
             {
                 Ok(self.upload_compressed(
                     &payload,
@@ -38,10 +42,12 @@ impl PtxGpuCodec {
                 ))
             }
             PtxFormat::Etc1
-                if self
-                    .device
-                    .features()
-                    .contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) =>
+                if descriptor.width.is_multiple_of(4)
+                    && descriptor.height.is_multiple_of(4)
+                    && self
+                        .device
+                        .features()
+                        .contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) =>
             {
                 Ok(self.upload_compressed(
                     &payload,

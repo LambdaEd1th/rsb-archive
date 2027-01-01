@@ -79,6 +79,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
             .unwrap();
         assert_eq!(astc.data.len(), 64);
         assert!(decode_astc_rgba8(&astc.data, 8, 8, 4, 4).is_ok());
+        assert_astc_preview_edges(&codec).await;
 
         let etc1 = codec
             .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxGpuFormat::Etc1))
@@ -484,6 +485,30 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                     .unwrap()
                     .into_raw();
                 assert_pixels_close(&actual, &expected, 1);
+
+                // WGPU rejects base levels that end inside a compressed
+                // block. Keep the original dimensions even with hardware ASTC.
+                let input = test_image(16, 13);
+                let encoded =
+                    encode_astc_rgba8(Rgba8Surface::from_image(&input), 5, 5, AstcQuality::FASTEST)
+                        .unwrap();
+                let desc = PtxTextureDescriptor {
+                    data: &encoded,
+                    width: 16,
+                    height: 13,
+                    format: PtxFormat::from(161),
+                    label: Some("partial 5x5 ASTC edge blocks"),
+                };
+                let uploaded = hardware_codec.upload(desc).unwrap();
+                assert_eq!(uploaded.backend(), DecodeBackend::CpuFallback);
+                assert_eq!((uploaded.width(), uploaded.height()), (16, 13));
+                let actual = hardware_codec.decode_rgba8(desc).await.unwrap();
+                assert_eq!(
+                    actual,
+                    decode_astc_rgba8(&encoded, 16, 13, 5, 5)
+                        .unwrap()
+                        .into_raw()
+                );
             }
             if compressed_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) {
                 let texture = hardware_codec
@@ -524,7 +549,7 @@ fn test_image(width: u32, height: u32) -> RgbaImage {
             (x * 31 + y * 7) as u8,
             (x * 11 + y * 29) as u8,
             (x * 19 + y * 13) as u8,
-            64 + (x * 9 + y * 5) as u8,
+            64 + ((x * 9 + y * 5) % 192) as u8,
         ])
     })
 }
@@ -541,4 +566,41 @@ fn assert_pixels_close(actual: &[u8], expected: &[u8], tolerance: u8) {
         maximum <= tolerance,
         "maximum channel difference {maximum} exceeds tolerance {tolerance}"
     );
+}
+
+async fn assert_astc_preview_edges(codec: &PtxGpuCodec) {
+    for (bw, bh) in rsb_archive::ASTC_BLOCK_SIZES {
+        let image = RgbaImage::from_fn(2 * bw + 1, bh, |x, y| {
+            let first = if x < bw {
+                x < bw / 2
+            } else if x < 2 * bw {
+                y < bh / 2
+            } else {
+                true
+            };
+            Rgba(if first {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 64]
+            })
+        });
+        let format = PtxFormat::Astc {
+            block_width: bw,
+            block_height: bh,
+        };
+        let encoded = codec
+            .encode_fast_rgba8(
+                image.as_raw(),
+                image.width(),
+                bh,
+                GpuEncodeOptions::new(format),
+            )
+            .await
+            .unwrap();
+        let actual = decode_astc_rgba8(&encoded.data, image.width(), bh, bw, bh).unwrap();
+        assert_eq!(
+            actual, image,
+            "{bw}×{bh} two-color edges and constant border"
+        );
+    }
 }

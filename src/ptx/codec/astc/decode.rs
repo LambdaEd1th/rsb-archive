@@ -3,7 +3,7 @@ use super::format::astc_data_size;
 use crate::error::{Result, RsbError};
 use image::{Rgba, RgbaImage};
 
-/// Decodes a raw ASTC LDR payload into canonical RGBA8 pixels.
+/// Decodes a raw ASTC payload using the linear LDR profile and UNORM8 output.
 pub fn decode_astc_rgba8(
     data: &[u8],
     width: u32,
@@ -23,8 +23,8 @@ pub fn decode_astc_rgba8(
     let mut image = RgbaImage::new(width, height);
     let blocks_x = width.div_ceil(block_width);
     for (block_index, block) in data.as_chunks::<16>().0.iter().enumerate() {
-        let block_x = block_index as u32 % blocks_x;
-        let block_y = block_index as u32 / blocks_x;
+        let block_x = (block_index % blocks_x as usize) as u32;
+        let block_y = (block_index / blocks_x as usize) as u32;
         let valid = astc_decode_block(block, footprint, |x, y, color| {
             let output_x = block_x * block_width + x;
             let output_y = block_y * block_height + y;

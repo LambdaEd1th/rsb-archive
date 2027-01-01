@@ -9,20 +9,7 @@ pub(crate) fn replace_region(
 ) -> PtxResult<Vec<u8>> {
     let descriptor = payload.descriptor();
     let (width, height) = (descriptor.width, descriptor.height);
-    let right = x.checked_add(patch.width());
-    let bottom = y.checked_add(patch.height());
-    if patch.width() == 0
-        || patch.height() == 0
-        || right.is_none_or(|v| v > width)
-        || bottom.is_none_or(|v| v > height)
-    {
-        return Err(PtxError::InvalidRegion {
-            x,
-            y,
-            width: patch.width(),
-            height: patch.height(),
-        });
-    }
+    payload.validate_region(x, y, patch.width(), patch.height())?;
     if !descriptor.format.is_etc1() {
         return Err(PtxError::UnsupportedFormat(descriptor.format));
     }

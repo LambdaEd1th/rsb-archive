@@ -91,21 +91,21 @@ impl Bits {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IntegerEncodingType {
+pub(super) enum IntegerEncodingType {
     JustBits,
     Quint,
     Trit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct IntegerEncoding {
-    encoding: IntegerEncodingType,
-    num_bits: u32,
+pub(super) struct IntegerEncoding {
+    pub(super) encoding: IntegerEncodingType,
+    pub(super) num_bits: u32,
 }
 
 impl IntegerEncoding {
     // Returns the number of bits required to encode n_vals values.
-    fn get_bit_length(&self, n_vals: u32) -> u32 {
+    pub(super) fn get_bit_length(&self, n_vals: u32) -> u32 {
         let mut total_bits = self.num_bits * n_vals;
         match self.encoding {
             IntegerEncodingType::JustBits => (),
@@ -114,6 +114,54 @@ impl IntegerEncoding {
         }
         total_bits
     }
+
+    // The encoder builds inverse tables once, using exactly the decoder's
+    // trit/quint expansion and the special gap at weight 33.
+    pub(super) fn unquantize(self, code: u32, weight: bool) -> u8 {
+        let n = self.num_bits;
+        let bit_value = code & ((1 << n) - 1);
+        let digit = code >> n;
+        let value = match self.encoding {
+            IntegerEncodingType::JustBits => replicate(bit_value, n, if weight { 6 } else { 8 }),
+            IntegerEncodingType::Trit => {
+                let trit = Trit {
+                    trit_value: digit,
+                    bit_value,
+                };
+                if weight {
+                    trit.decode_weight(n)
+                } else {
+                    u32::from(trit.decode_color(n))
+                }
+            }
+            IntegerEncodingType::Quint => {
+                let quint = Quint {
+                    quint_value: digit,
+                    bit_value,
+                };
+                if weight {
+                    quint.decode_weight(n)
+                } else {
+                    u32::from(quint.decode_color(n))
+                }
+            }
+        };
+        (value + u32::from(weight && value > 32)) as u8
+    }
+}
+
+pub(super) fn trit_index(bits: u8) -> usize {
+    decode_trit_block(&mut InputBitStream::new(u128::from(bits)), 0)
+        .enumerate()
+        .map(|(i, v)| (v.trit_value as usize) * 3usize.pow(i as u32))
+        .sum()
+}
+
+pub(super) fn quint_index(bits: u8) -> usize {
+    decode_quint_block(&mut InputBitStream::new(u128::from(bits)), 0)
+        .enumerate()
+        .map(|(i, v)| (v.quint_value as usize) * 5usize.pow(i as u32))
+        .sum()
 }
 
 fn decode_color(a: u32, b: u32, c: u32, d: u32) -> u8 {
@@ -435,7 +483,7 @@ const fn create_encoding(mut max_val: u32) -> IntegerEncoding {
     }
 }
 
-static ENCODING_MAP: [IntegerEncoding; 256] = {
+pub(super) static ENCODING_MAP: [IntegerEncoding; 256] = {
     let mut result = [IntegerEncoding {
         encoding: IntegerEncodingType::JustBits,
         num_bits: 0,
@@ -507,6 +555,25 @@ impl TexelWeightParams {
         }
         ret
     }
+}
+
+/// Invert the block mode table for the encoder without a second layout parser.
+pub(super) fn weight_layout(mode: u16) -> Option<(u32, u32, bool, u32)> {
+    let grid = decode_block_info(&mut InputBitStream::new(u128::from(mode)));
+    if grid.is_error
+        || grid.void_extent_hdr
+        || grid.void_extent_ldr
+        || grid.get_num_weight_values() > 64
+        || !(24..=96).contains(&grid.get_packed_bit_size())
+    {
+        return None;
+    }
+    Some((
+        grid.width,
+        grid.height,
+        grid.is_dual_plane,
+        grid.max_weight + 1,
+    ))
 }
 
 fn decode_block_info(strm: &mut InputBitStream) -> TexelWeightParams {
@@ -1039,7 +1106,7 @@ fn select_partition(
     }
 }
 
-fn select_2d_partition(
+pub(super) fn select_2d_partition(
     seed: u32,
     x: u32,
     y: u32,
@@ -1070,7 +1137,7 @@ fn blue_contract(r: i32, g: i32, b: i32, a: i32) -> [u8; 4] {
 }
 
 // Section c.2.14
-fn compute_endpoints(color_values: &mut &[u8], endpoint_mods: u32) -> [[u8; 4]; 2] {
+pub(super) fn compute_endpoints(color_values: &mut &[u8], endpoint_mods: u32) -> [[u8; 4]; 2] {
     let ep1: [u8; 4];
     let ep2: [u8; 4];
     macro_rules! read_int_values {
@@ -1296,6 +1363,14 @@ impl Footprint {
     }
 }
 
+/// Linear LDR interpolation for an eight-bit target. Replicate endpoint
+/// bytes to UNORM16, round the weighted sum, then take the high byte.
+#[inline]
+pub(super) fn interpolate(a: u8, b: u8, weight: u32) -> u8 {
+    let sum = u32::from(a) * (64 - weight) + u32::from(b) * weight;
+    ((sum * 257 + 32) >> 14) as u8
+}
+
 /// Decode an ASTC block from a 16-byte buffer.
 ///
 ///  - `input` contains the raw ASTC data for one block.
@@ -1509,17 +1584,17 @@ pub fn astc_decode_block<F: FnMut(u32, u32, [u8; 4])>(
 
             let mut p = [0; 4];
             for (c, p) in p.iter_mut().enumerate() {
-                let c0 = endpoints[partition][0][c] as u32 * 0x101;
-                let c1 = endpoints[partition][1][c] as u32 * 0x101;
-
                 let mut plane = 0;
                 if weight_params.is_dual_plane && (plane_idx & 3 == c as u32) {
                     plane = 1;
                 }
 
                 let weight = weights[plane][(j * block_width + i) as usize];
-                let color = (c0 * (64 - weight) + c1 * weight + 32) / 64;
-                *p = u8::try_from(((color * 255) + 32767) / 65536).unwrap();
+                *p = interpolate(
+                    endpoints[partition][0][c],
+                    endpoints[partition][1][c],
+                    weight,
+                );
             }
 
             writer(i, j, p);

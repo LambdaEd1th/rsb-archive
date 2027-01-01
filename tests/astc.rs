@@ -158,6 +158,54 @@ fn ptx_encoder_and_decoder_dispatch_pvz2_astc_codes() {
 }
 
 #[test]
+fn linear_unorm8_matches_reference_interpolation() {
+    // Synthetic LDR blocks verified with astcenc 5.7.1, ASTCENC_TYPE_U8.
+    // Both rounding directions matter, including alpha on an independent plane.
+    let cases = [
+        (
+            4,
+            [
+                66, 130, 72, 62, 245, 237, 1, 0, 137, 34, 73, 210, 221, 175, 89, 93,
+            ],
+            0,
+            0,
+            [119, 119, 119, 248],
+        ),
+        (
+            4,
+            [
+                2, 132, 46, 169, 18, 110, 0, 0, 0, 0, 0, 192, 99, 102, 67, 59,
+            ],
+            0,
+            1,
+            [137, 137, 137, 45],
+        ),
+        (
+            4,
+            [
+                19, 88, 41, 72, 63, 63, 114, 3, 138, 23, 206, 23, 47, 160, 246, 218,
+            ],
+            0,
+            0,
+            [75, 75, 75, 152],
+        ),
+        (
+            5,
+            [
+                242, 8, 151, 181, 76, 23, 243, 139, 194, 177, 229, 160, 88, 114, 126, 252,
+            ],
+            3,
+            1,
+            [60, 40, 101, 191],
+        ),
+    ];
+    for (size, block, x, y, expected) in cases {
+        let image = decode_astc_rgba8(&block, size, size, size, size).unwrap();
+        assert_eq!(image.get_pixel(x, y).0, expected);
+    }
+}
+
+#[test]
 fn preserves_exact_constant_colors() {
     use image::{Rgba, RgbaImage};
     use rsb_archive::{Rgba8Surface, encode_astc_rgba8};
@@ -222,4 +270,63 @@ fn rejects_illegal_blocks_without_panicking() {
             let _ = decode_astc_rgba8(&block, block_width, block_height, block_width, block_height);
         }
     }
+}
+
+#[test]
+fn retains_opposing_channels_on_all_footprints() {
+    use image::{Rgba, RgbaImage};
+    use rsb_archive::{Rgba8Surface, encode_astc_rgba8};
+    for (w, h) in ASTC_BLOCK_SIZES {
+        for vertical in [false, true] {
+            let image = RgbaImage::from_fn(w, h, |x, y| {
+                let first = if vertical { y < h / 2 } else { x < w / 2 };
+                Rgba(if first {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                })
+            });
+            let data =
+                encode_astc_rgba8(Rgba8Surface::from_image(&image), w, h, AstcQuality::MEDIUM)
+                    .unwrap();
+            let decoded = decode_astc_rgba8(&data, w, h, w, h).unwrap();
+            assert_eq!(decoded, image, "edge in {w}x{h}, vertical={vertical}");
+        }
+    }
+}
+
+#[test]
+fn quality_presets_expand_the_search_without_counting_edge_padding() {
+    use image::{Rgba, RgbaImage};
+    use rsb_archive::{Rgba8Surface, encode_astc_rgba8};
+    let input = RgbaImage::from_fn(16, 14, |x, y| {
+        let u = (x * 255 / 15) as u8;
+        let v = (y * 255 / 13) as u8;
+        Rgba([u, 255 - u, v, 255 - v])
+    });
+    let errors = [
+        AstcQuality::FASTEST,
+        AstcQuality::FAST,
+        AstcQuality::MEDIUM,
+        AstcQuality::THOROUGH,
+        AstcQuality::VERY_THOROUGH,
+        AstcQuality::EXHAUSTIVE,
+    ]
+    .map(|quality| {
+        let data = encode_astc_rgba8(Rgba8Surface::from_image(&input), 5, 5, quality).unwrap();
+        let image = decode_astc_rgba8(&data, 16, 14, 5, 5).unwrap();
+        let mut error = 0u64;
+        for (a, b) in input.pixels().zip(image.pixels()) {
+            for c in 0..4 {
+                let weight = if c == 3 { 384 } else { 64 + u64::from(a[3]) };
+                error += u64::from(a[c].abs_diff(b[c])).pow(2) * weight;
+            }
+        }
+        error
+    });
+    assert!(
+        errors.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{errors:?}"
+    );
+    assert!(errors[3] > errors[4] && errors[4] > errors[5], "{errors:?}");
 }
