@@ -3,7 +3,7 @@ use image::RgbaImage;
 use crate::error::Result as RsbResult;
 use crate::ptx::codec::astc::{AstcQuality, encode_astc_rgba8};
 use crate::ptx::codec::etc1::{Etc1Plane, encode_palette, encode_plane};
-use crate::ptx::codec::packed::{encode_linear, encode_tiled};
+use crate::ptx::codec::packed::{PackedEdit, encode_linear, encode_tiled};
 use crate::ptx::codec::pvrtc::encode_pvrtc_4bpp_rgba8;
 use crate::ptx::error::{PtxError, Result};
 use crate::ptx::{ChannelOrder, PtxDescriptor, PtxFormat, PtxPayload, Rgba8Surface};
@@ -25,15 +25,21 @@ impl PtxEncodeOptions {
             astc_quality: AstcQuality::MEDIUM,
         }
     }
+
+    pub(crate) fn descriptor(self, surface: Rgba8Surface<'_>) -> Result<PtxDescriptor> {
+        Ok(
+            PtxDescriptor::new(surface.width(), surface.height(), self.format)?
+                .with_row_pitch(self.row_pitch)
+                .with_channel_order(self.channel_order),
+        )
+    }
 }
 
 pub struct PtxEncoder;
 
 impl PtxEncoder {
     pub fn encode_surface(surface: Rgba8Surface<'_>, options: PtxEncodeOptions) -> Result<Vec<u8>> {
-        let descriptor = PtxDescriptor::new(surface.width(), surface.height(), options.format)?
-            .with_row_pitch(options.row_pitch)
-            .with_channel_order(options.channel_order);
+        let descriptor = options.descriptor(surface)?;
         match options.format {
             PtxFormat::Rgba8888
             | PtxFormat::Rgba4444
@@ -89,6 +95,19 @@ impl PtxEncoder {
 
     pub fn encode_image(image: &RgbaImage, options: PtxEncodeOptions) -> Result<Vec<u8>> {
         Self::encode_surface(Rgba8Surface::from_image(image), options)
+    }
+
+    /// Replace just the visible texels of a linear or 32x32 tiled PTX.
+    /// All other bytes, including row and tile padding, are retained.
+    pub fn replace_packed_region(
+        payload: &PtxPayload<'_>,
+        x: u32,
+        y: u32,
+        replacement: Rgba8Surface<'_>,
+    ) -> Result<Vec<u8>> {
+        let edit = PackedEdit::new(payload, x, y, replacement)?;
+        let bytes = Self::encode_surface(replacement, edit.options())?;
+        Ok(edit.apply(&bytes))
     }
 
     /// Replace an ETC1 atlas region and return the complete PTX payload.

@@ -1,7 +1,7 @@
 use image::{Rgba, RgbaImage};
 use rsb_archive::{
     ChannelOrder, PtxDecoder, PtxDescriptor, PtxEncodeOptions, PtxEncoder, PtxFormat,
-    PtxFormatCode, PtxPayload, PtxPayloadLayout, PtxRsbMetadata, resolve_rsb_format,
+    PtxFormatCode, PtxPayload, PtxPayloadLayout, PtxRsbMetadata, Rgba8Surface, resolve_rsb_format,
 };
 
 #[test]
@@ -228,4 +228,53 @@ fn resolves_rsb_pitch_after_resolving_platform_aliases() {
     assert!(PtxFormat::from(161).rsb_pitch(u32::MAX, 0).is_err());
     assert!(PtxFormat::from(161).rsb_pitch(0, 0).is_err());
     assert!(PtxFormat::from(161).rsb_pitch(64, -1).is_err());
+}
+
+#[test]
+fn packed_edits_keep_every_byte_outside_the_patch_including_padding() {
+    let (w, h) = (67, 35);
+    let (x, y) = (29, 31);
+    let patch = RgbaImage::from_fn(38, 4, |i, j| {
+        Rgba([i as u8, j as u8, 240, 127 + (i % 2) as u8])
+    });
+    let surface = Rgba8Surface::from_image(&patch);
+    for code in (0..4).chain(21..24).chain(200..211) {
+        let format = PtxFormat::from(code);
+        let mut options = PtxEncodeOptions::new(format);
+        options.channel_order = ChannelOrder::Bgra;
+        options.row_pitch = format.bytes_per_pixel().map(|n| n * w + 5);
+        let desc = PtxDescriptor::new(w, h, format)
+            .unwrap()
+            .with_channel_order(options.channel_order)
+            .with_row_pitch(options.row_pitch);
+        let layout = PtxPayloadLayout::for_encode(desc).unwrap();
+        let original = vec![0xad; layout.total_len];
+        let payload = PtxPayload::parse(&original, desc).unwrap();
+        let mut atlas = RgbaImage::new(w, h);
+        image::imageops::replace(&mut atlas, &patch, x.into(), y.into());
+        let expected = PtxEncoder::encode_image(&atlas, options).unwrap();
+        let edited = PtxEncoder::replace_packed_region(&payload, x, y, surface).unwrap();
+        // Independently mark bytes belonging to the patch by encoding a
+        // white mask. Every packed format represents opaque white as all ones.
+        let mut mask = RgbaImage::new(w, h);
+        image::imageops::replace(
+            &mut mask,
+            &RgbaImage::from_pixel(38, 4, Rgba([255; 4])),
+            x.into(),
+            y.into(),
+        );
+        let mask = PtxEncoder::encode_image(&mask, options).unwrap();
+        for (i, &v) in edited.iter().enumerate() {
+            assert_eq!(
+                v,
+                if mask[i] != 0 {
+                    expected[i]
+                } else {
+                    original[i]
+                },
+                "{format:?} byte {i}"
+            );
+        }
+        assert!(PtxEncoder::replace_packed_region(&payload, x + 1, y, surface).is_err());
+    }
 }

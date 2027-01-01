@@ -2,7 +2,7 @@ use crate::ptx::error::{PtxError, Result};
 use crate::ptx::{ChannelOrder, PtxFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Discriminants are the linear PTX codes consumed by decode_packed.wgsl.
+// Both packed shaders use the linear PTX codes, with tiling set separately.
 #[repr(u8)]
 pub(crate) enum PackedPixelFormat {
     Rgba8888 = 0,

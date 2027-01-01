@@ -15,6 +15,8 @@ pub use decode::{
     decode_etc1_a8_rgba8, decode_etc1_rgba8, decode_palette_alpha_rgba8,
     decode_palette_alpha_values,
 };
+#[cfg(feature = "gpu-core")]
+pub(crate) use edit::Etc1Edit;
 pub(crate) use edit::replace_region;
 pub use encode::{encode_alpha, encode_palette_alpha_rgba8};
 pub use fit::{encode_etc1_alpha_block, gen_etc1 as encode_etc1_block, gen_etc1, vertical_etc1};

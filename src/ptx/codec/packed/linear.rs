@@ -2,7 +2,7 @@ use image::RgbaImage;
 
 use super::PackedPixelFormat;
 use crate::ptx::error::{PtxError, Result};
-use crate::ptx::{PtxDescriptor, PtxPayloadLayout, Rgba8Surface};
+use crate::ptx::{ChannelOrder, PtxDescriptor, PtxPayloadLayout, Rgba8Surface};
 
 pub(crate) fn encode_linear(
     surface: Rgba8Surface<'_>,
@@ -12,6 +12,18 @@ pub(crate) fn encode_linear(
     let layout = PtxPayloadLayout::for_encode(descriptor)?;
     let row_bytes = surface.width() as usize * format.byte_len();
     let pitch = descriptor.row_pitch.unwrap_or(row_bytes as u32) as usize;
+    // Even when the pitches match, never copy padding from the source.
+    if format == PackedPixelFormat::Rgba8888 && descriptor.channel_order == ChannelOrder::Rgba {
+        if pitch == row_bytes && surface.stride() as usize == row_bytes {
+            return Ok(surface.data()[..layout.total_len].to_vec());
+        }
+        let mut output = vec![0; layout.total_len];
+        let rows = surface.data().chunks_exact(surface.stride() as usize);
+        for (src, dst) in rows.zip(output.chunks_exact_mut(pitch)) {
+            dst[..row_bytes].copy_from_slice(&src[..row_bytes]);
+        }
+        return Ok(output);
+    }
     let mut output = vec![0; layout.total_len];
     for y in 0..surface.height() {
         let row_offset = y as usize * pitch;

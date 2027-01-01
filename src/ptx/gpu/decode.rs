@@ -1,9 +1,8 @@
-pub(super) mod buffers;
 mod compute;
 mod plan;
 mod upload;
 
-use self::{buffers::STAGING, plan::Source};
+use self::plan::Source;
 use super::{
     PtxGpuCodec, PtxGpuError, PtxGpuTexture, PtxTextureDescriptor, Result, readback::map_buffer,
 };
@@ -89,13 +88,10 @@ impl PtxGpuCodec {
             }
             Source::Cpu => unreachable!(),
         };
-        let staging = self.buffers.take(&self.device, output.size(), STAGING);
-        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, output.size());
-        self.queue.submit(Some(encoder.finish()));
+        let staging = self.submit_readback(encoder, output);
         if let Some(buffer) = intermediate {
             self.buffers.recycle(buffer);
         }
-        self.buffers.recycle(output);
         let bytes = map_buffer(&self.device, &staging).await?;
         self.buffers.recycle(staging);
         Ok(bytes)

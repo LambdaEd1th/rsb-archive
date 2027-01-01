@@ -15,32 +15,6 @@ pub(super) fn create_uniform<T: Pod>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    input: &wgpu::Buffer,
-    output: &wgpu::Buffer,
-    uniform: &wgpu::Buffer,
-    width: u32,
-    height: u32,
-    label: &'static str,
-) {
-    dispatch_groups(
-        device,
-        encoder,
-        pipeline,
-        &[
-            input.as_entire_binding(),
-            output.as_entire_binding(),
-            uniform.as_entire_binding(),
-        ],
-        groups(width, height),
-        label,
-    );
-}
-
 pub(super) fn groups(width: u32, height: u32) -> [u32; 2] {
     [
         width.div_ceil(WORKGROUP_SIZE),

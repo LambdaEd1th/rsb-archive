@@ -4,8 +4,8 @@ use super::PackedPixelFormat;
 use crate::ptx::error::{PtxError, Result};
 use crate::ptx::{PtxDescriptor, PtxPayloadLayout, Rgba8Surface};
 
-const TILE_WIDTH: u32 = 32;
-const TILE_HEIGHT: u32 = 32;
+pub(super) const TILE_WIDTH: u32 = 32;
+pub(super) const TILE_HEIGHT: u32 = 32;
 
 pub(crate) fn encode_tiled(
     surface: Rgba8Surface<'_>,

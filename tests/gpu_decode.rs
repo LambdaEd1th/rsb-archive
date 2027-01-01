@@ -2,31 +2,14 @@
 
 use image::{Rgba, RgbaImage, imageops};
 use rsb_archive::{
-    ASTC_BLOCK_SIZES, AstcQuality, ChannelOrder, DecodeBackend, GpuEncodeOptions, PtxDecoder,
-    PtxDescriptor, PtxFormat, PtxGpuCodec, PtxGpuError, PtxPayload, PtxPayloadLayout, Rgba8Surface,
-    encode_astc_rgba8, supported_optional_features,
+    ASTC_BLOCK_SIZES, AstcQuality, ChannelOrder, DecodeBackend, PtxDecoder, PtxDescriptor,
+    PtxFormat, PtxGpuCodec, PtxGpuError, PtxPayload, PtxPayloadLayout, Rgba8Surface,
+    encode_astc_rgba8,
 };
 
-async fn codec(hardware: bool, limits: wgpu::Limits) -> Option<PtxGpuCodec> {
-    let adapter = wgpu::Instance::default()
-        .request_adapter(&wgpu::RequestAdapterOptions::default())
-        .await
-        .ok()?;
-    let features = if hardware {
-        supported_optional_features(&adapter)
-    } else {
-        wgpu::Features::empty()
-    };
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            required_features: features,
-            required_limits: limits,
-            ..Default::default()
-        })
-        .await
-        .ok()?;
-    Some(PtxGpuCodec::new(&device, &queue))
-}
+#[path = "support/gpu.rs"]
+mod gpu;
+use gpu::codec;
 
 fn assert_close(actual: &[u8], expected: &[u8], tolerance: u8) {
     assert_eq!(actual.len(), expected.len());
@@ -60,7 +43,6 @@ fn reads_every_packed_layout_with_pitch_swizzle_and_partial_tiles() {
         for code in (0..4).chain(21..24).chain(200..211) {
             let format = PtxFormat::from(code);
             assert!(format.supports_gpu_decode());
-            assert!(!format.supports_gpu_encode());
             for (pad, order) in [
                 (0, ChannelOrder::Rgba),
                 (4, ChannelOrder::Bgra),
@@ -89,13 +71,6 @@ fn reads_every_packed_layout_with_pitch_swizzle_and_partial_tiles() {
                 check_preview(&codec, &payload, 0).await;
             }
         }
-        // A decode capability never implies a new encoder.
-        assert!(matches!(
-            codec
-                .encode_fast_rgba8(&[0; 4], 1, 1, GpuEncodeOptions::new(PtxFormat::A8))
-                .await,
-            Err(PtxGpuError::UnsupportedFormat)
-        ));
     });
 }
 

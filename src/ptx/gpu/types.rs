@@ -23,7 +23,9 @@ pub enum DecodeBackend {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeBackend {
+    /// WGSL encoding, including any requested ASTC search passes.
     ComputeFast,
+    /// Device limits required the CPU path, or no blocks needed encoding.
     CpuFallback,
 }
 
@@ -36,6 +38,7 @@ pub struct GpuEncodedPtx {
 #[derive(Debug, Clone, Copy)]
 pub struct GpuEncodeOptions {
     pub format: PtxFormat,
+    /// Retain embedded alpha for PVRTC4. A separate A8 plane is always kept.
     pub include_alpha: bool,
     pub label: Option<&'static str>,
 }

@@ -138,3 +138,5 @@ fn tables_fit_the_declared_storage_bound() {
         assert!((table.len() * 4) as u64 <= MAX_TABLE_BYTES);
     }
 }
+
+pub(crate) mod search;

@@ -126,6 +126,21 @@ impl Grid {
         error
     }
 
+    /// Store the exact infill taps and the reciprocal column sums used
+    /// for projection. The identity grid needs no table entries.
+    #[cfg(feature = "gpu-core")]
+    pub(super) fn append_gpu_taps(&self, data: &mut Vec<u32>) -> u32 {
+        if self.taps.is_empty() {
+            return 0;
+        }
+        let offset = data.len() as u32;
+        for tap in &self.taps {
+            data.extend([u32::from_le_bytes(tap.index), u32::from_le_bytes(tap.coeff)]);
+        }
+        data.extend(self.normalization[..self.len()].iter().map(|v| v.to_bits()));
+        offset
+    }
+
     pub fn infill(&self, weights: &Weights, out: &mut [u8]) {
         if self.taps.is_empty() {
             out.copy_from_slice(&weights[..out.len()]);

@@ -5,7 +5,7 @@ struct Params {
     block_height: u32,
     blocks_x: u32,
     blocks_y: u32,
-    output_offset_words: u32,
+    first_block_y: u32,
     flags: u32,
 }
 
@@ -51,14 +51,14 @@ fn dot4(a: vec4<i32>, b: vec4<i32>) -> i32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) {
+    if (gid.x >= params.blocks_x || gid.y >= params.height / 4u) {
         return;
     }
     let mask_x = params.blocks_x - 1u;
     let mask_y = params.blocks_y - 1u;
     var modulation_data = 0u;
     for (var py = 0u; py < 4u; py += 1u) {
-        let y0 = (gid.y + select(0xffffffffu, 0u, py >= 2u)) & mask_y;
+        let y0 = (params.first_block_y + gid.y + select(0xffffffffu, 0u, py >= 2u)) & mask_y;
         let y1 = (y0 + 1u) & mask_y;
         for (var px = 0u; px < 4u; px += 1u) {
             let x0 = (gid.x + select(0xffffffffu, 0u, px >= 2u)) & mask_x;
@@ -85,6 +85,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             modulation_data |= modulation << ((py * 4u + px) * 2u);
         }
     }
-    let index = morton_rect(gid.x, gid.y);
+    let index = morton_rect(gid.x, params.first_block_y + gid.y);
     packets[2u * index] = modulation_data;
 }

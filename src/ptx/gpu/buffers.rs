@@ -5,10 +5,11 @@ use wgpu::{Buffer, BufferUsages as Usage, Device};
 
 const CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const STORAGE: Usage = Usage::STORAGE.union(Usage::COPY_SRC);
+pub(super) const INPUT: Usage = Usage::STORAGE.union(Usage::COPY_DST);
 pub(super) const STAGING: Usage = Usage::MAP_READ.union(Usage::COPY_DST);
 
 #[derive(Default)]
-pub(in crate::ptx::gpu) struct Buffers(Mutex<Vec<Buffer>>);
+pub(super) struct Buffers(Mutex<Vec<Buffer>>);
 
 impl Buffers {
     pub(super) fn take(&self, device: &Device, size: u64, usage: Usage) -> Buffer {
@@ -22,7 +23,7 @@ impl Buffers {
             return cached.swap_remove(i);
         }
         device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PTX decoder scratch"),
+            label: Some("PTX codec scratch"),
             size,
             usage,
             mapped_at_creation: false,

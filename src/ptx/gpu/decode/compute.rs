@@ -1,12 +1,13 @@
 use super::super::{
     PtxGpuCodec, Result,
+    buffers::STORAGE,
     dispatch::{create_uniform, dispatch_groups, groups},
     params::{AstcParams, DecodeParams, PackedParams},
     pipelines::Kernel,
     util::usize_to_u32,
 };
-use super::{buffers::STORAGE, plan::rgba_bytes};
-use crate::ptx::{ChannelOrder, PtxFormat, PtxPayload, codec::packed::PackedPixelFormat};
+use super::plan::rgba_bytes;
+use crate::ptx::{PtxFormat, PtxPayload};
 use wgpu::{BindingResource, Buffer, CommandEncoder, util::DeviceExt};
 
 impl PtxGpuCodec {
@@ -79,24 +80,7 @@ impl PtxGpuCodec {
                     label,
                 )
             }
-            format => {
-                let packed = PackedPixelFormat::from_ptx(format)?;
-                let bytes_per_pixel = packed.byte_len() as u32;
-                create_uniform(
-                    &self.device,
-                    &PackedParams {
-                        width,
-                        height,
-                        pitch: d.row_pitch.unwrap_or(width * bytes_per_pixel),
-                        bytes_per_pixel,
-                        format: packed as u32,
-                        bgra: u32::from(d.channel_order == ChannelOrder::Bgra),
-                        tiled: u32::from(format.is_tiled()),
-                        stride,
-                    },
-                    label,
-                )
-            }
+            _ => create_uniform(&self.device, &PackedParams::new(d, stride)?, label),
         };
         let input = self
             .device
@@ -117,7 +101,7 @@ impl PtxGpuCodec {
         dispatch_groups(
             &self.device,
             encoder,
-            pipelines.decoder(&self.device, kernel),
+            pipelines.pipeline(&self.device, kernel),
             &bindings,
             workgroups,
             "PTX decode",
@@ -144,7 +128,7 @@ impl PtxGpuCodec {
         dispatch_groups(
             &self.device,
             encoder,
-            pipelines.decoder(&self.device, kernel),
+            pipelines.pipeline(&self.device, kernel),
             &[
                 source,
                 output.as_entire_binding(),

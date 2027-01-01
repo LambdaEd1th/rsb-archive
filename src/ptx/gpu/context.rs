@@ -1,4 +1,4 @@
-use super::decode::buffers::Buffers;
+use super::buffers::Buffers;
 use super::pipelines::{Pipelines, supports_compute_limits};
 
 /// Reusable PTX codec and renderer resources bound to one WGPU device.
@@ -37,12 +37,12 @@ impl PtxGpuCodec {
 
     pub(super) fn fits_storage(&self, bytes: u64) -> bool {
         // Shaders use 32-bit byte offsets. BufferInit rounds up to whole words.
-        bytes <= u64::from(u32::MAX)
-            && bytes.next_multiple_of(4)
-                <= self
-                    .limits
-                    .max_storage_buffer_binding_size
-                    .min(self.limits.max_buffer_size)
+        let limit = self
+            .limits
+            .max_storage_buffer_binding_size
+            .min(self.limits.max_buffer_size)
+            .min(u64::from(u32::MAX));
+        bytes <= (limit & !3)
     }
 
     pub(super) fn fits_dispatch(&self, groups: [u32; 2]) -> bool {

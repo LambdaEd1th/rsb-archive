@@ -105,24 +105,15 @@ impl PtxFormat {
         }
     }
 
-    /// Only formats with a fast block encoder are accepted by encode_fast_rgba8.
+    /// Fast GPU encoding is available for every resolved two-dimensional
+    /// format. This does not guarantee that a particular image fits a device.
     pub const fn supports_gpu_encode(self) -> bool {
-        self.supports_gpu_decode() && self.is_gpu_supported()
+        self.supports_gpu_decode()
     }
 
-    /// Original set of compressed formats supported in both directions.
-    /// Use supports_gpu_decode or supports_gpu_encode for new callers.
+    /// Formats supported in both directions.
     pub const fn is_gpu_supported(self) -> bool {
-        matches!(
-            self,
-            Self::Astc { .. }
-                | Self::Pvrtc4BppRgba
-                | Self::Pvrtc4BppRgbaA8
-                | Self::Etc1
-                | Self::Etc1A8
-                | Self::Etc1CompressedAlpha
-                | Self::Etc1Palette
-        )
+        self.supports_gpu_decode() && self.supports_gpu_encode()
     }
 }
 

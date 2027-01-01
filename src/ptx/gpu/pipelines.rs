@@ -8,7 +8,13 @@ pub(super) const WORKGROUP_SIZE: u32 = 8;
 /// worker needs neither the block encoders nor all fourteen ASTC tables.
 #[derive(Default)]
 pub(super) struct Pipelines {
-    encoders: OnceLock<EncoderPipelines>,
+    encode_packed: OnceLock<wgpu::ComputePipeline>,
+    encode_etc1: OnceLock<wgpu::ComputePipeline>,
+    encode_alpha: OnceLock<wgpu::ComputePipeline>,
+    encode_pvrtc_endpoints: OnceLock<wgpu::ComputePipeline>,
+    encode_pvrtc_modulation: OnceLock<wgpu::ComputePipeline>,
+    encode_astc: OnceLock<wgpu::ComputePipeline>,
+    search_astc: OnceLock<wgpu::ComputePipeline>,
     etc: OnceLock<wgpu::ComputePipeline>,
     pvrtc: OnceLock<wgpu::ComputePipeline>,
     packed: OnceLock<wgpu::ComputePipeline>,
@@ -16,6 +22,7 @@ pub(super) struct Pipelines {
     sample: OnceLock<wgpu::ComputePipeline>,
     resize: OnceLock<wgpu::ComputePipeline>,
     tables: [OnceLock<AstcTable>; ASTC_BLOCK_SIZES.len()],
+    search_tables: [OnceLock<wgpu::Buffer>; ASTC_BLOCK_SIZES.len()],
 }
 
 pub(super) struct AstcTable {
@@ -25,6 +32,14 @@ pub(super) struct AstcTable {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kernel {
+    EncodePacked,
+    EncodeEtc1,
+    EncodeAlpha,
+    EncodePvrtcEndpoints,
+    EncodePvrtcModulation,
+    EncodeAstc,
+    SearchAstc { bw: u32, bh: u32 },
+
     Etc,
     Pvrtc,
     Packed,
@@ -34,12 +49,52 @@ pub(super) enum Kernel {
 }
 
 impl Pipelines {
-    pub fn encoders(&self, device: &wgpu::Device) -> &EncoderPipelines {
-        self.encoders.get_or_init(|| EncoderPipelines::new(device))
-    }
-
-    pub fn decoder(&self, device: &wgpu::Device, kernel: Kernel) -> &wgpu::ComputePipeline {
+    pub fn pipeline(&self, device: &wgpu::Device, kernel: Kernel) -> &wgpu::ComputePipeline {
         let (slot, label, source) = match kernel {
+            Kernel::EncodePacked => (
+                &self.encode_packed,
+                "PTX packed encode",
+                include_str!("shaders/encode_packed.wgsl"),
+            ),
+            Kernel::EncodeEtc1 => (
+                &self.encode_etc1,
+                "PTX etc1 encode",
+                concat!(
+                    include_str!("shaders/etc1.wgsl"),
+                    include_str!("shaders/encode_etc1.wgsl")
+                ),
+            ),
+            Kernel::EncodeAlpha => (
+                &self.encode_alpha,
+                "PTX alpha encode",
+                include_str!("shaders/encode_alpha.wgsl"),
+            ),
+            Kernel::EncodePvrtcEndpoints => (
+                &self.encode_pvrtc_endpoints,
+                "PTX pvrtc endpoints encode",
+                concat!(
+                    include_str!("shaders/pvrtc.wgsl"),
+                    include_str!("shaders/encode_pvrtc_endpoints.wgsl")
+                ),
+            ),
+            Kernel::EncodePvrtcModulation => (
+                &self.encode_pvrtc_modulation,
+                "PTX pvrtc modulation encode",
+                concat!(
+                    include_str!("shaders/pvrtc.wgsl"),
+                    include_str!("shaders/encode_pvrtc_modulation.wgsl")
+                ),
+            ),
+            Kernel::EncodeAstc => (
+                &self.encode_astc,
+                "PTX astc encode",
+                include_str!("shaders/encode_astc.wgsl"),
+            ),
+            Kernel::SearchAstc { .. } => (
+                &self.search_astc,
+                "PTX ASTC endpoint and grid search",
+                include_str!("shaders/search_astc.wgsl"),
+            ),
             Kernel::Etc => (
                 &self.etc,
                 "PTX ETC1 decode",
@@ -88,12 +143,26 @@ impl Pipelines {
         slot.get_or_init(|| create_pipeline(device, label, source))
     }
 
-    pub fn astc_table(&self, device: &wgpu::Device, bw: u32, bh: u32) -> &AstcTable {
-        let i = ASTC_BLOCK_SIZES
+    fn footprint(bw: u32, bh: u32) -> usize {
+        ASTC_BLOCK_SIZES
             .iter()
             .position(|&size| size == (bw, bh))
-            .expect("validated ASTC footprint");
-        self.tables[i].get_or_init(|| {
+            .expect("validated ASTC footprint")
+    }
+
+    pub fn search_table(&self, device: &wgpu::Device, bw: u32, bh: u32) -> &wgpu::Buffer {
+        self.search_tables[Self::footprint(bw, bh)].get_or_init(|| {
+            let words = astc::gpu::search::tables(bw, bh);
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("PTX ASTC search tables"),
+                contents: bytemuck::cast_slice(&words),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        })
+    }
+
+    pub fn astc_table(&self, device: &wgpu::Device, bw: u32, bh: u32) -> &AstcTable {
+        self.tables[Self::footprint(bw, bh)].get_or_init(|| {
             let (words, partitions) = astc::gpu::tables(bw, bh);
             let data = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("PTX ASTC decode tables"),
@@ -102,55 +171,6 @@ impl Pipelines {
             });
             AstcTable { data, partitions }
         })
-    }
-}
-
-pub(super) struct EncoderPipelines {
-    pub encode_astc: wgpu::ComputePipeline,
-    pub encode_alpha: wgpu::ComputePipeline,
-    pub encode_etc1: wgpu::ComputePipeline,
-    pub encode_pvrtc_endpoints: wgpu::ComputePipeline,
-    pub encode_pvrtc_modulation: wgpu::ComputePipeline,
-}
-
-impl EncoderPipelines {
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self {
-            encode_astc: create_pipeline(
-                device,
-                "rsb-archive ASTC fast compute encoder",
-                include_str!("shaders/encode_astc.wgsl"),
-            ),
-            encode_alpha: create_pipeline(
-                device,
-                "rsb-archive alpha plane compute encoder",
-                include_str!("shaders/encode_alpha.wgsl"),
-            ),
-            encode_etc1: create_pipeline(
-                device,
-                "rsb-archive ETC1 fast compute encoder",
-                concat!(
-                    include_str!("shaders/etc1.wgsl"),
-                    include_str!("shaders/encode_etc1.wgsl")
-                ),
-            ),
-            encode_pvrtc_endpoints: create_pipeline(
-                device,
-                "rsb-archive PVRTC endpoint compute encoder",
-                concat!(
-                    include_str!("shaders/pvrtc.wgsl"),
-                    include_str!("shaders/encode_pvrtc_endpoints.wgsl")
-                ),
-            ),
-            encode_pvrtc_modulation: create_pipeline(
-                device,
-                "rsb-archive PVRTC modulation compute encoder",
-                concat!(
-                    include_str!("shaders/pvrtc.wgsl"),
-                    include_str!("shaders/encode_pvrtc_modulation.wgsl")
-                ),
-            ),
-        }
     }
 }
 

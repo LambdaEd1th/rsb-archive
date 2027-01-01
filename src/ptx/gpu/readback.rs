@@ -1,25 +1,22 @@
 use super::{PtxGpuError, Result};
 use futures_channel::oneshot;
 
-pub(crate) async fn read_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::Buffer,
-    size: u64,
-    label: &str,
-) -> Result<Vec<u8>> {
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, size);
-    queue.submit(Some(encoder.finish()));
-
-    map_buffer(device, &readback).await
+impl super::PtxGpuCodec {
+    /// Submit the copy in the same command buffer as the compute passes.
+    /// The storage lease ends at submission, the staging lease after unmapping.
+    pub(super) fn submit_readback(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        output: wgpu::Buffer,
+    ) -> wgpu::Buffer {
+        let staging = self
+            .buffers
+            .take(&self.device, output.size(), super::buffers::STAGING);
+        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, output.size());
+        self.queue.submit(Some(encoder.finish()));
+        self.buffers.recycle(output);
+        staging
+    }
 }
 
 pub(crate) async fn map_buffer(_device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>> {

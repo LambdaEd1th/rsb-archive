@@ -1,17 +1,24 @@
-use wgpu::util::DeviceExt;
+mod edit;
+mod plan;
+mod pvrtc;
 
-use super::dispatch::{create_uniform, dispatch};
-use super::params::{AlphaEncodeParams, BlockEncodeParams};
-use super::readback::read_buffer;
-use super::util::{align_usize, usize_to_u32};
-use super::{EncodeBackend, GpuEncodeOptions, GpuEncodedPtx, PtxGpuCodec, PtxGpuError, Result};
+use self::plan::{PALETTE, Pass, Strip};
+use super::{
+    EncodeBackend, GpuEncodeOptions, GpuEncodedPtx, PtxGpuCodec, PtxGpuError, Result,
+    buffers::{INPUT, STORAGE},
+    dispatch::{create_uniform, dispatch_groups},
+    pipelines::{Kernel, Pipelines},
+    readback::map_buffer,
+    util::align_usize,
+};
 use crate::ptx::{
     AstcQuality, PtxDescriptor, PtxEncodeOptions, PtxEncoder, PtxFormat, PtxPayloadLayout,
     Rgba8Surface, encode_pvrtc_4bpp_rgba8,
 };
 
 impl PtxGpuCodec {
-    /// Encodes tightly packed RGBA8 pixels using the GPU fast path when available.
+    /// Encode tightly packed RGBA8 pixels. The fast ASTC path is intended
+    /// for previews. Use encode_surface for quality-controlled ASTC output.
     pub async fn encode_fast_rgba8(
         &self,
         rgba8: &[u8],
@@ -26,291 +33,228 @@ impl PtxGpuCodec {
             .checked_mul(4)
             .ok_or(PtxGpuError::DimensionsOverflow)?;
         let surface = Rgba8Surface::new(rgba8, width, height, stride)?;
-        let descriptor = PtxDescriptor::new(width, height, options.format)?;
-        let layout = PtxPayloadLayout::for_encode(descriptor)?;
-        let Some(pipelines) = self.pipelines.as_ref() else {
-            return self.encode_cpu_fallback(surface, options);
-        };
+        let mut layout = PtxEncodeOptions::new(options.format);
+        layout.astc_quality = AstcQuality::FASTEST;
+        self.encode(surface, layout, options.include_alpha, options.label)
+            .await
+    }
 
-        let pixels = width as usize * height as usize;
-        let color_size = layout.color.end;
-        let palette_stream_size = pixels.div_ceil(2);
-        let palette_output = options.format == PtxFormat::Etc1Palette;
-        let gpu_output_size = if palette_output {
-            color_size
-                .checked_add(palette_stream_size)
-                .ok_or(PtxGpuError::DimensionsOverflow)?
+    /// Encode a strided source using the same pitch and channel order as
+    /// PtxEncoder. ASTC quality controls GPU search effort, with different
+    /// candidates than the CPU encoder. Devices without the required limits
+    /// use the requested CPU quality instead.
+    pub async fn encode_surface(
+        &self,
+        surface: Rgba8Surface<'_>,
+        options: PtxEncodeOptions,
+    ) -> Result<GpuEncodedPtx> {
+        if !options.format.supports_gpu_encode() {
+            return Err(PtxGpuError::unsupported(options.format));
+        }
+        self.encode(surface, options, true, None).await
+    }
+
+    async fn encode(
+        &self,
+        surface: Rgba8Surface<'_>,
+        options: PtxEncodeOptions,
+        include_alpha: bool,
+        label: Option<&'static str>,
+    ) -> Result<GpuEncodedPtx> {
+        let d = options.descriptor(surface)?;
+        let layout = PtxPayloadLayout::for_encode(d)?;
+        let fallback = || cpu_fallback(surface, options, include_alpha);
+        let Some(pipelines) = &self.pipelines else {
+            return fallback();
+        };
+        let job = Job {
+            codec: self,
+            pipelines,
+            label: label.unwrap_or("PTX encode"),
+            stride: surface.stride(),
+            include_alpha,
+            quality: options.astc_quality,
+        };
+        let Some(strip) = job.plan(d)? else {
+            return fallback();
+        };
+        let header = if d.format == PtxFormat::Etc1Palette {
+            &PALETTE[..]
         } else {
-            layout.total_len
+            &[]
         };
-        let padded_output_size = align_usize(gpu_output_size, 4)?;
-        if !self.fits_storage(rgba8.len() as u64)
-            || !self.fits_storage(padded_output_size as u64)
-            || !self.fits_dispatch(super::dispatch::groups(width, height))
-        {
-            return self.encode_cpu_fallback(surface, options);
-        }
-        let pipelines = pipelines.encoders(&self.device);
-        let input = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rsb-archive PTX GPU encoder input"),
-                contents: rgba8,
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: options.label.or(Some("rsb-archive PTX GPU encoder output")),
-            size: padded_output_size as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rsb-archive PTX GPU encode commands"),
-            });
-
-        match options.format {
-            PtxFormat::Astc {
-                block_width,
-                block_height,
-            } => {
-                let params = block_params(
-                    width,
-                    height,
-                    block_width,
-                    block_height,
-                    0,
-                    crate::ptx::codec::astc::preview_modes(block_width, block_height),
-                );
-                dispatch_block(
-                    &self.device,
-                    &mut encoder,
-                    &pipelines.encode_astc,
-                    &input,
-                    &output,
-                    params,
-                    "rsb-archive ASTC fast encode pass",
-                );
+        let data = if strip.rows == d.height {
+            let mut data = job.run(surface, &strip).await?;
+            if !header.is_empty() {
+                data.splice(strip.color_len..strip.color_len, header.iter().copied());
             }
-            PtxFormat::Etc1
-            | PtxFormat::Etc1A8
-            | PtxFormat::Etc1CompressedAlpha
-            | PtxFormat::Etc1Palette => {
-                let color_params = block_params(width, height, 4, 4, 0, 0);
-                dispatch_block(
-                    &self.device,
-                    &mut encoder,
-                    &pipelines.encode_etc1,
-                    &input,
-                    &output,
-                    color_params,
-                    "rsb-archive ETC1 fast encode pass",
-                );
-                match options.format {
-                    PtxFormat::Etc1A8 => self.dispatch_alpha(
-                        &mut encoder,
-                        &pipelines.encode_alpha,
-                        &input,
-                        &output,
-                        surface,
-                        color_size,
-                        1,
-                    )?,
-                    PtxFormat::Etc1CompressedAlpha => {
-                        let alpha_params =
-                            block_params(width, height, 4, 4, usize_to_u32(color_size)? / 4, 2);
-                        dispatch_block(
-                            &self.device,
-                            &mut encoder,
-                            &pipelines.encode_etc1,
-                            &input,
-                            &output,
-                            alpha_params,
-                            "rsb-archive ETC1 compressed alpha encode pass",
-                        );
-                    }
-                    PtxFormat::Etc1Palette => self.dispatch_alpha(
-                        &mut encoder,
-                        &pipelines.encode_alpha,
-                        &input,
-                        &output,
-                        surface,
-                        color_size,
-                        3,
-                    )?,
-                    _ => {}
-                }
+            data
+        } else if matches!(
+            d.format,
+            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8
+        ) {
+            if !self.fits_storage(layout.total_len as u64) {
+                return fallback();
             }
-            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8 => {
-                let params = block_params(
-                    width,
-                    height,
-                    4,
-                    4,
-                    0,
-                    u32::from(options.include_alpha && options.format == PtxFormat::Pvrtc4BppRgba),
-                );
-                dispatch_block(
-                    &self.device,
-                    &mut encoder,
-                    &pipelines.encode_pvrtc_endpoints,
-                    &input,
-                    &output,
-                    params,
-                    "rsb-archive PVRTC endpoint pass",
-                );
-                dispatch_block(
-                    &self.device,
-                    &mut encoder,
-                    &pipelines.encode_pvrtc_modulation,
-                    &input,
-                    &output,
-                    params,
-                    "rsb-archive PVRTC modulation pass",
-                );
-                if options.format == PtxFormat::Pvrtc4BppRgbaA8 {
-                    self.dispatch_alpha(
-                        &mut encoder,
-                        &pipelines.encode_alpha,
-                        &input,
-                        &output,
-                        surface,
-                        color_size,
-                        1,
-                    )?;
-                }
+            job.pvrtc(surface, &strip, &layout).await?
+        } else {
+            // Keep the two planes contiguous, with a single palette header.
+            // A non-final strip always holds a whole number of index bytes.
+            let mut data = vec![0u8; layout.total_len];
+            let mut color = 0;
+            let mut alpha = layout.color.end;
+            data[alpha..alpha + header.len()].copy_from_slice(header);
+            alpha += header.len();
+            let mut row = 0;
+            while row < d.height {
+                let tail;
+                let part = if d.height - row < strip.rows {
+                    let last = PtxDescriptor {
+                        height: d.height - row,
+                        ..d
+                    };
+                    let Some(plan) = job.try_rows(last)? else {
+                        return fallback();
+                    };
+                    tail = plan;
+                    &tail
+                } else {
+                    &strip
+                };
+                let band = rows(surface, row, part.rows)?;
+                let bytes = job.run(band, part).await?;
+                let (rgb, a) = bytes.split_at(part.color_len);
+                data[color..color + rgb.len()].copy_from_slice(rgb);
+                data[alpha..alpha + a.len()].copy_from_slice(a);
+                color += rgb.len();
+                alpha += a.len();
+                row += part.rows;
             }
-            _ => return Err(PtxGpuError::UnsupportedFormat),
-        }
-
-        self.queue.submit(Some(encoder.finish()));
-        let mut data = read_buffer(
-            &self.device,
-            &self.queue,
-            &output,
-            padded_output_size as u64,
-            "rsb-archive PTX GPU encode readback",
-        )
-        .await?;
-        data.truncate(gpu_output_size);
-        if palette_output {
-            let stream = data.split_off(color_size);
-            data.push(16);
-            data.extend(0u8..16);
-            data.extend_from_slice(&stream[..palette_stream_size]);
-        }
+            debug_assert_eq!(color, layout.color.end);
+            debug_assert_eq!(alpha, layout.total_len);
+            data
+        };
         Ok(GpuEncodedPtx {
             data,
             backend: EncodeBackend::ComputeFast,
         })
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_alpha(
+struct Job<'a> {
+    codec: &'a PtxGpuCodec,
+    pipelines: &'a Pipelines,
+    label: &'static str,
+    stride: u32,
+    include_alpha: bool,
+    quality: AstcQuality,
+}
+
+fn rows(surface: Rgba8Surface<'_>, first: u32, count: u32) -> Result<Rgba8Surface<'_>> {
+    let start = first as usize * surface.stride() as usize;
+    Ok(Rgba8Surface::new(
+        &surface.data()[start..],
+        surface.width(),
+        count,
+        surface.stride(),
+    )?)
+}
+
+impl Job<'_> {
+    async fn run(&self, surface: Rgba8Surface<'_>, strip: &Strip) -> Result<Vec<u8>> {
+        let input = self.upload(surface, strip)?;
+        let output = self
+            .codec
+            .buffers
+            .take(&self.codec.device, strip.storage_size, STORAGE);
+        let encoder = self.dispatch(&input, &output, &strip.passes);
+        let staging = self.codec.submit_readback(encoder, output);
+        self.codec.buffers.recycle(input);
+        let mut data = self.read(staging).await?;
+        data.truncate(strip.output_len);
+        Ok(data)
+    }
+
+    fn upload(&self, surface: Rgba8Surface<'_>, strip: &Strip) -> Result<wgpu::Buffer> {
+        let codec = self.codec;
+        let device = &codec.device;
+        let tight;
+        let src = if surface.stride() == strip.stride {
+            &surface.data()[..strip.stride as usize * strip.rows as usize]
+        } else {
+            // Block encoders read tightly packed words. Only compact padded
+            // sources and only the rows belonging to this dispatch.
+            tight = surface.to_image();
+            tight.as_raw().as_slice()
+        };
+        let input = codec
+            .buffers
+            .take(device, align_usize(src.len(), 4)? as u64, INPUT);
+        let whole = src.len() & !3;
+        codec.queue.write_buffer(&input, 0, &src[..whole]);
+        if whole != src.len() {
+            let mut tail = [0; 4];
+            tail[..src.len() - whole].copy_from_slice(&src[whole..]);
+            codec.queue.write_buffer(&input, whole as u64, &tail);
+        }
+        Ok(input)
+    }
+
+    fn dispatch(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::ComputePipeline,
         input: &wgpu::Buffer,
         output: &wgpu::Buffer,
-        surface: Rgba8Surface<'_>,
-        output_offset: usize,
-        mode: u32,
-    ) -> Result<()> {
-        let pixels_per_word = if mode == 3 { 8 } else { 4 };
-        let pixels = surface.width() as usize * surface.height() as usize;
-        let word_count = usize_to_u32(pixels.div_ceil(pixels_per_word))?;
-        // A single row can exceed the dispatch limit on a 2048² A8 texture.
-        // Keep the stream contiguous even when a word straddles two rows.
-        let words_per_row = surface.width().div_ceil(pixels_per_word as u32);
-        let params = AlphaEncodeParams {
-            width: surface.width(),
-            height: surface.height(),
-            reserved_0: 0,
-            reserved_1: 0,
-            words_per_row,
-            reserved_2: 0,
-            output_offset_words: usize_to_u32(output_offset)? / 4,
-            mode,
-        };
-        let uniform = create_uniform(
-            &self.device,
-            &params,
-            "rsb-archive alpha plane encode parameters",
-        );
-        dispatch(
-            &self.device,
-            encoder,
-            pipeline,
-            input,
-            output,
-            &uniform,
-            words_per_row,
-            word_count.div_ceil(words_per_row),
-            "rsb-archive alpha plane encode pass",
-        );
-        Ok(())
+        passes: &[Pass],
+    ) -> wgpu::CommandEncoder {
+        let device = &self.codec.device;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(self.label),
+        });
+        for pass in passes {
+            let uniform = create_uniform(device, &pass.uniform, "PTX encode parameters");
+            let mut bindings = vec![
+                input.as_entire_binding(),
+                output.as_entire_binding(),
+                uniform.as_entire_binding(),
+            ];
+            if let Kernel::SearchAstc { bw, bh } = pass.kernel {
+                bindings.push(
+                    self.pipelines
+                        .search_table(device, bw, bh)
+                        .as_entire_binding(),
+                );
+            }
+            dispatch_groups(
+                device,
+                &mut encoder,
+                self.pipelines.pipeline(device, pass.kernel),
+                &bindings,
+                pass.groups,
+                self.label,
+            );
+        }
+        encoder
     }
 
-    fn encode_cpu_fallback(
-        &self,
-        surface: Rgba8Surface<'_>,
-        options: GpuEncodeOptions,
-    ) -> Result<GpuEncodedPtx> {
-        let data = if options.format == PtxFormat::Pvrtc4BppRgba && !options.include_alpha {
-            encode_pvrtc_4bpp_rgba8(surface, false)?
-        } else {
-            let mut cpu_options = PtxEncodeOptions::new(options.format);
-            cpu_options.astc_quality = AstcQuality::FASTEST;
-            PtxEncoder::encode_surface(surface, cpu_options)?
-        };
-        Ok(GpuEncodedPtx {
-            data,
-            backend: EncodeBackend::CpuFallback,
-        })
+    async fn read(&self, staging: wgpu::Buffer) -> Result<Vec<u8>> {
+        let data = map_buffer(&self.codec.device, &staging).await?;
+        self.codec.buffers.recycle(staging);
+        Ok(data)
     }
 }
 
-fn block_params(
-    width: u32,
-    height: u32,
-    block_width: u32,
-    block_height: u32,
-    output_offset_words: u32,
-    flags: u32,
-) -> BlockEncodeParams {
-    BlockEncodeParams {
-        width,
-        height,
-        block_width,
-        block_height,
-        blocks_x: width.div_ceil(block_width),
-        blocks_y: height.div_ceil(block_height),
-        output_offset_words,
-        flags,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_block(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    input: &wgpu::Buffer,
-    output: &wgpu::Buffer,
-    params: BlockEncodeParams,
-    label: &'static str,
-) {
-    let uniform = create_uniform(device, &params, "rsb-archive block encode parameters");
-    dispatch(
-        device,
-        encoder,
-        pipeline,
-        input,
-        output,
-        &uniform,
-        params.blocks_x,
-        params.blocks_y,
-        label,
-    );
+fn cpu_fallback(
+    surface: Rgba8Surface<'_>,
+    options: PtxEncodeOptions,
+    include_alpha: bool,
+) -> Result<GpuEncodedPtx> {
+    let data = if options.format == PtxFormat::Pvrtc4BppRgba && !include_alpha {
+        encode_pvrtc_4bpp_rgba8(surface, false)?
+    } else {
+        PtxEncoder::encode_surface(surface, options)?
+    };
+    Ok(GpuEncodedPtx {
+        data,
+        backend: EncodeBackend::CpuFallback,
+    })
 }

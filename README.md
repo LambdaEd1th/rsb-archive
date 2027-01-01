@@ -53,9 +53,9 @@ rsb-archive = {
 }
 ```
 
-Use `PtxFormat::supports_gpu_decode()` for all resolved PTX formats and
-`supports_gpu_encode()` for the fast ASTC, ETC1 and PVRTC encoders. Reuse a
-`PtxGpuCodec` per device to share pipelines, lookup tables and scratch buffers.
+All resolved RSB texture formats support both `supports_gpu_decode()` and
+`supports_gpu_encode()`. Reuse a `PtxGpuCodec` per device to share pipelines,
+lookup tables and scratch buffers. Each pipeline is created on first use.
 
 - `upload_payload` takes a validated `PtxPayload`. RGBA and BGRA can upload
   directly. WGSL handles pitched rows, 32×32 tiles and packed channels.
@@ -69,6 +69,13 @@ Use `PtxFormat::supports_gpu_decode()` for all resolved PTX formats and
   target width and height within the original image and applies a triangle
   filter before readback. GPU rounding can vary slightly across devices.
   Use `PtxDecoder` for byte-exact exports and edits.
+- `encode_surface` takes a borrowed `Rgba8Surface` and `PtxEncodeOptions`.
+  Source stride, output pitch and channel order are independent. The encoder
+  can split large inputs at block or tile boundaries. PVRTC needs its whole
+  encoded plane for interpolation across the seams.
+- `replace_packed_region` writes only the sprite bytes, preserving original row
+  and tile padding. `replace_etc1_region` batches changed color and grayscale
+  blocks and retains the original bytes of untouched blocks.
 
 Insufficient compute or buffer limits select the CPU path. Uploading beyond
 the device's maximum texture dimension returns `TextureTooLarge`. Keep the
@@ -78,9 +85,15 @@ Use `supported_optional_features(&adapter)` when requesting the WGPU device.
 CPU and compute ETC1 encoders score both block splits and the individual
 and differential modes with the same integer error metric. PVRTC1 4bpp
 decoders interpolate the RGB555 and A4 endpoints before expanding to RGBA8.
-The compute ASTC encoder fits two color endpoints and a single weight
-plane for previews. Only solid blocks use a constant color. Use `PtxEncoder`
-for quality-oriented ASTC exports.
+
+`encode_fast_rgba8` uses the lowest ASTC effort. On devices with
+`supports_astc_search()`, each block keeps its initial fit as a candidate
+and compares decoded error across weight grids, endpoint precisions,
+independent channel weights and two-partition masks. `encode_surface`
+uses `astc_quality` to expand this search and refine the endpoints.
+GPU and CPU presets have different candidate sets. Use `PtxEncoder` when
+you need the CPU encoder's output. If the search is unavailable, higher
+efforts fall back to the requested CPU quality.
 
 CPU and GPU APIs use the same resolved `PtxFormat`. `Etc1A8` represents an
 uncompressed A8 plane, while `Etc1CompressedAlpha` represents a second ETC1

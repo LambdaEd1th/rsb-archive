@@ -75,6 +75,28 @@ fn patterns(w: u32, h: u32, count: usize) -> &'static [Pattern] {
     })
 }
 
+// Each GPU record contains the two-partition seed, a 64-sample mask
+// for comparison and the exact label of every texel for the winning fit.
+// Inverting both labels gives the same mask distance.
+#[cfg(feature = "gpu-core")]
+pub(super) fn append_gpu_patterns(w: u32, h: u32, words: &mut Vec<u32>) {
+    let patterns = patterns(w, h, 2);
+    words.extend([patterns.len() as u32, 3 + (w * h).div_ceil(32)]);
+    for pattern in patterns {
+        let mask = pattern.bits[0];
+        words.extend([pattern.seed << 13, mask as u32, (mask >> 32) as u32]);
+        let part = Partition::new(w, h, 2, pattern.seed);
+        for chunk in part.labels[..(w * h) as usize].chunks(32) {
+            words.push(
+                chunk
+                    .iter()
+                    .rev()
+                    .fold(0, |word, &b| (word << 1) | u32::from(b)),
+            );
+        }
+    }
+}
+
 #[inline]
 fn distance(a: [f32; 4], b: [f32; 4]) -> f32 {
     let mut score = 0.0;

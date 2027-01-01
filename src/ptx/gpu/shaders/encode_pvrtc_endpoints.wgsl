@@ -5,7 +5,7 @@ struct Params {
     block_height: u32,
     blocks_x: u32,
     blocks_y: u32,
-    output_offset_words: u32,
+    first_block_y: u32,
     flags: u32,
 }
 
@@ -55,7 +55,7 @@ fn pack_b(color: vec4<u32>) -> u32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) {
+    if (gid.x >= params.blocks_x || gid.y >= params.height / 4u) {
         return;
     }
     let first = unpack(input_pixels[(gid.y * 4u) * params.width + gid.x * 4u]);
@@ -72,5 +72,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         minimum.a = 255u;
         maximum.a = 255u;
     }
-    packets[morton_rect(gid.x, gid.y)] = vec2<u32>(0u, pack_a(minimum) | pack_b(maximum));
+    packets[morton_rect(gid.x, params.first_block_y + gid.y)] = vec2<u32>(0u, pack_a(minimum) | pack_b(maximum));
 }

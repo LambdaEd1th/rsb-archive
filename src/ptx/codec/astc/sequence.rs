@@ -17,14 +17,14 @@ static WEIGHTS: LazyLock<Vec<Quant>> =
 
 // Choose the smallest bit pattern for each tuple so that the missing
 // high bits in an incomplete group are zero.
-static TRITS: LazyLock<[u8; 243]> = LazyLock::new(|| {
+pub(super) static TRITS: LazyLock<[u8; 243]> = LazyLock::new(|| {
     let mut table = [0; 243];
     for bits in (0..=255).rev() {
         table[trit_index(bits)] = bits;
     }
     table
 });
-static QUINTS: LazyLock<[u8; 125]> = LazyLock::new(|| {
+pub(super) static QUINTS: LazyLock<[u8; 125]> = LazyLock::new(|| {
     let mut table = [0; 125];
     for bits in (0..=127).rev() {
         table[quint_index(bits)] = bits;
@@ -92,6 +92,23 @@ impl Quant {
     #[inline]
     pub fn nearest(&self, value: u8) -> u8 {
         self.nearest[value as usize]
+    }
+
+    #[cfg(feature = "gpu-core")]
+    pub(super) fn append_gpu_codes(&self, words: &mut Vec<u32>, weight: bool) -> u32 {
+        let radix = match self.encoding.encoding {
+            IntegerEncodingType::JustBits => 0,
+            IntegerEncodingType::Trit => 3,
+            IntegerEncodingType::Quint => 5,
+        };
+        let start = words.len() as u32;
+        words.push(self.encoding.num_bits | (radix << 8));
+        for value in 0..=if weight { 64 } else { 255 } {
+            let decoded = self.nearest(value);
+            let code = self.codes[decoded as usize];
+            words.push(u32::from(decoded) | (u32::from(code) << 8));
+        }
+        start
     }
 
     pub fn pack(&self, values: &[u8]) -> u128 {

@@ -5,6 +5,7 @@
 //! graph, while UI applications can opt into hardware ASTC/ETC sampling,
 //! portable compute decoding, fast compute encoding, and preview rendering.
 
+mod buffers;
 mod context;
 mod decode;
 mod dispatch;
