@@ -52,6 +52,10 @@ fn read_pixel(x: u32, y: u32) -> u32 {
             let d = byte_at(offset + 3u);
             return select(rgba(a, b, c, d), rgba(c, b, a, d), p.bgra != 0u || p.format == 208u);
         }
+        case 149u: {
+            let alpha = byte_at(p.width * p.height * 4u + y * p.width + x);
+            return rgba(byte_at(offset + 2u), b, a, alpha);
+        }
         case 1u: { return rgba(expand4(v >> 12u), expand4(v >> 8u), expand4(v >> 4u), expand4(v)); }
         case 2u: { return rgba(expand5(v >> 11u), expand6(v >> 5u), expand5(v), 255u); }
         case 3u: { return rgba(expand5(v >> 11u), expand5(v >> 6u), expand5(v >> 1u), 255u * (v & 1u)); }

@@ -13,7 +13,8 @@ pub use pack::{pack_rsg, pack_rsg_with_profile};
 pub use profile::{RsgCodec, RsgDetection, RsgProbe, RsgProfile};
 pub use section::{RsgPart, RsgSection};
 pub use types::{
-    Part0Info, Part1Extra, Part1Info, RSG_FOURCC, RSG_MAGIC, RsgHeader, RsgPayload, UnpackedFile,
+    GeneralPayload, RSG_FOURCC, RSG_MAGIC, RsgHeader, RsgPayload, TextureEntryInfo, TexturePayload,
+    UnpackedFile,
 };
 pub use unpack::{
     unpack_rsg, unpack_rsg_bytes, unpack_rsg_bytes_with_profile, unpack_rsg_with_profile,

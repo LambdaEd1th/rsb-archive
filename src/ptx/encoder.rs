@@ -4,7 +4,7 @@ use crate::error::Result as RsbResult;
 use crate::ptx::codec::astc::{AstcQuality, encode_astc_rgba8};
 use crate::ptx::codec::etc1::{Etc1Plane, encode_palette, encode_plane};
 use crate::ptx::codec::packed::{PackedEdit, encode_linear, encode_tiled};
-use crate::ptx::codec::pvrtc::encode_pvrtc_4bpp_rgba8;
+use crate::ptx::codec::pvrtc::{encode_pvrtc_2bpp_rgba8, encode_pvrtc_4bpp_rgba8};
 use crate::ptx::error::{PtxError, Result};
 use crate::ptx::{ChannelOrder, PtxDescriptor, PtxFormat, PtxPayload, Rgba8Surface};
 
@@ -60,6 +60,18 @@ impl PtxEncoder {
                 encode_tiled(surface, descriptor)
             }
             PtxFormat::Etc1 => encode_plane(surface, Etc1Plane::Color),
+            PtxFormat::Bgra8A8 => {
+                let layout = crate::ptx::PtxPayloadLayout::for_encode(descriptor)?;
+                let mut output = Vec::with_capacity(layout.total_len);
+                for y in 0..surface.height() {
+                    for x in 0..surface.width() {
+                        let [r, g, b, _] = surface.pixel(x, y);
+                        output.extend_from_slice(&[b, g, r, 255]);
+                    }
+                }
+                append_a8(&mut output, surface);
+                Ok(output)
+            }
             PtxFormat::Etc1A8 => {
                 let mut output = encode_plane(surface, Etc1Plane::Color)?;
                 append_a8(&mut output, surface);
@@ -75,11 +87,14 @@ impl PtxEncoder {
                 output.extend(encode_palette(surface)?);
                 Ok(output)
             }
-            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8 => {
+            PtxFormat::Pvrtc1Rgba2Bpp => {
+                encode_pvrtc_2bpp_rgba8(surface, true).map_err(PtxError::from)
+            }
+            PtxFormat::Pvrtc1Rgba4Bpp | PtxFormat::Pvrtc1Rgb4BppA8 => {
                 let mut output =
-                    encode_pvrtc_4bpp_rgba8(surface, options.format == PtxFormat::Pvrtc4BppRgba)
+                    encode_pvrtc_4bpp_rgba8(surface, options.format == PtxFormat::Pvrtc1Rgba4Bpp)
                         .map_err(PtxError::from)?;
-                if options.format == PtxFormat::Pvrtc4BppRgbaA8 {
+                if options.format == PtxFormat::Pvrtc1Rgb4BppA8 {
                     append_a8(&mut output, surface);
                 }
                 Ok(output)

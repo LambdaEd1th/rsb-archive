@@ -25,12 +25,48 @@ pub struct PtxPayloadLayout {
 
 impl PtxPayloadLayout {
     pub fn for_decode(descriptor: PtxDescriptor, data: &[u8]) -> Result<Self> {
-        let layout = Self::build(descriptor, Some(data))?;
-        if data.len() != layout.total_len {
+        let count = if descriptor.format == PtxFormat::Etc1Palette {
+            let offset = etc1_plane_size(descriptor.width, descriptor.height)?;
+            Some(
+                *data
+                    .get(offset)
+                    .ok_or_else(|| PtxError::InvalidPalette("missing palette count".into()))?,
+            )
+        } else {
+            None
+        };
+        Self::for_length(descriptor, data.len(), count)
+    }
+
+    /// Streaming plans have directory sizes, but may not own the texture data.
+    pub(crate) fn for_length(
+        descriptor: PtxDescriptor,
+        length: usize,
+        palette_count: Option<u8>,
+    ) -> Result<Self> {
+        let count = if descriptor.format == PtxFormat::Etc1Palette && palette_count.is_none() {
+            let pixels = pixel_count(descriptor.width, descriptor.height)?;
+            let color = etc1_plane_size(descriptor.width, descriptor.height)?;
+            let tail = length.checked_sub(color);
+            Some(
+                (0..=u8::MAX)
+                    .find(|&count| {
+                        crate::ptx::codec::etc1::palette_size(count, pixels)
+                            .is_ok_and(|len| Some(len) == tail)
+                    })
+                    .ok_or_else(|| {
+                        PtxError::InvalidPalette("size does not match any palette".into())
+                    })?,
+            )
+        } else {
+            palette_count
+        };
+        let layout = Self::build(descriptor, count)?;
+        if length != layout.total_len {
             return Err(PtxError::InvalidPayloadSize {
                 format: descriptor.format,
                 expected: layout.total_len,
-                actual: data.len(),
+                actual: length,
             });
         }
         Ok(layout)
@@ -40,7 +76,7 @@ impl PtxPayloadLayout {
         Self::build(descriptor, None)
     }
 
-    fn build(descriptor: PtxDescriptor, data: Option<&[u8]>) -> Result<Self> {
+    fn build(descriptor: PtxDescriptor, palette_count: Option<u8>) -> Result<Self> {
         let width = descriptor.width;
         let height = descriptor.height;
         if width == 0 || height == 0 {
@@ -92,8 +128,19 @@ impl PtxPayloadLayout {
                 Ok(single_plane(checked_usize(blocks * 32 * 32 * 2)?))
             }
             PtxFormat::Etc1 => Ok(single_plane(etc1_plane_size(width, height)?)),
-            PtxFormat::Etc1A8 => {
-                let color_len = etc1_plane_size(width, height)?;
+            PtxFormat::Etc1A8 | PtxFormat::Pvrtc1Rgb4BppA8 | PtxFormat::Bgra8A8 => {
+                let color_len = match descriptor.format {
+                    PtxFormat::Etc1A8 => etc1_plane_size(width, height)?,
+                    PtxFormat::Pvrtc1Rgb4BppA8 => pvrtc_plane_size(width, height)?,
+                    _ => {
+                        let pitch = descriptor.row_pitch.unwrap_or_default();
+                        descriptor.format.rsb_pitch(
+                            width,
+                            i32::try_from(pitch).map_err(|_| PtxError::DimensionsOverflow)?,
+                        )?;
+                        pixels.checked_mul(4).ok_or(PtxError::DimensionsOverflow)?
+                    }
+                };
                 let total_len = color_len
                     .checked_add(pixels)
                     .ok_or(PtxError::DimensionsOverflow)?;
@@ -122,12 +169,7 @@ impl PtxPayloadLayout {
             }
             PtxFormat::Etc1Palette => {
                 let color_len = etc1_plane_size(width, height)?;
-                let count = match data {
-                    Some(data) => *data
-                        .get(color_len)
-                        .ok_or_else(|| PtxError::InvalidPalette("missing palette count".into()))?,
-                    None => 16,
-                };
+                let count = palette_count.unwrap_or(16);
                 let alpha_len = crate::ptx::codec::etc1::palette_size(count, pixels)?;
                 let total_len = color_len
                     .checked_add(alpha_len)
@@ -141,21 +183,8 @@ impl PtxPayloadLayout {
                     total_len,
                 })
             }
-            PtxFormat::Pvrtc4BppRgba => Ok(single_plane(pvrtc_plane_size(width, height)?)),
-            PtxFormat::Pvrtc4BppRgbaA8 => {
-                let color_len = pvrtc_plane_size(width, height)?;
-                let total_len = color_len
-                    .checked_add(pixels)
-                    .ok_or(PtxError::DimensionsOverflow)?;
-                Ok(Self {
-                    color: 0..color_len,
-                    alpha: Some(PtxPlaneLayout {
-                        range: color_len..total_len,
-                        encoding: PtxAlphaEncoding::A8,
-                    }),
-                    total_len,
-                })
-            }
+            PtxFormat::Pvrtc1Rgba2Bpp => Ok(single_plane(pvrtc2_plane_size(width, height)?)),
+            PtxFormat::Pvrtc1Rgba4Bpp => Ok(single_plane(pvrtc_plane_size(width, height)?)),
             PtxFormat::Astc {
                 block_width,
                 block_height,
@@ -233,6 +262,17 @@ pub(crate) fn pixel_count(width: u32, height: u32) -> Result<usize> {
 
 pub(crate) fn etc1_plane_size(width: u32, height: u32) -> Result<usize> {
     checked_usize(u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * 8)
+}
+
+pub(crate) fn pvrtc2_plane_size(width: u32, height: u32) -> Result<usize> {
+    if width < 16 || height < 8 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return Err(PtxError::InvalidPvrtc2BppDimensions { width, height });
+    }
+    let pixels = pixel_count(width, height)?;
+    if pixels > isize::MAX as usize / 4 {
+        return Err(PtxError::DimensionsOverflow);
+    }
+    Ok(pixels / 4)
 }
 
 pub(crate) fn pvrtc_plane_size(width: u32, height: u32) -> Result<usize> {

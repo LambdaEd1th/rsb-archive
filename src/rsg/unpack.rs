@@ -74,7 +74,7 @@ fn unpack_stream(
     start: u64,
     header: RsgHeader,
 ) -> Result<Vec<UnpackedFile>> {
-    let directory = RsgDirectory::read(reader, offset(start, header.file_list_offset)?, &header)?;
+    let directory = RsgDirectory::read(reader, offset(start, header.directory_offset)?, &header)?;
     let general = read_section(reader, start, header.section(RsgPart::General))?;
     let textures = read_section(reader, start, header.section(RsgPart::Texture))?;
     unpack(directory, &general, &textures)

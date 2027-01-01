@@ -60,6 +60,10 @@ impl RgbaI32 {
     pub const fn new(r: i32, g: i32, b: i32, a: i32) -> Self {
         Self { r, g, b, a }
     }
+
+    pub const fn dot(self, other: Self) -> i32 {
+        self.r * other.r + self.g * other.g + self.b * other.b + self.a * other.a
+    }
 }
 
 impl std::ops::Add for RgbaI32 {
@@ -98,13 +102,6 @@ impl std::ops::Mul<i32> for RgbaI32 {
     }
 }
 
-impl std::ops::Rem<RgbaI32> for RgbaI32 {
-    type Output = i32; // Dot product? In code: color.r * x.r + ...
-    fn rem(self, other: Self) -> i32 {
-        self.r * other.r + self.g * other.g + self.b * other.b + self.a * other.a
-    }
-}
-
 /// Widened signed RGB working value used by block encoders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RgbI32 {
@@ -116,6 +113,10 @@ pub struct RgbI32 {
 impl RgbI32 {
     pub const fn new(r: i32, g: i32, b: i32) -> Self {
         Self { r, g, b }
+    }
+
+    pub const fn dot(self, other: Self) -> i32 {
+        self.r * other.r + self.g * other.g + self.b * other.b
     }
 }
 
@@ -149,13 +150,6 @@ impl std::ops::Mul<i32> for RgbI32 {
             g: self.g * scalar,
             b: self.b * scalar,
         }
-    }
-}
-
-impl std::ops::Rem<RgbI32> for RgbI32 {
-    type Output = i32;
-    fn rem(self, other: Self) -> i32 {
-        self.r * other.r + self.g * other.g + self.b * other.b
     }
 }
 

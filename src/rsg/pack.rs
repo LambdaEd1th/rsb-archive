@@ -1,13 +1,13 @@
 use super::{RsgCodec, RsgPart, RsgProfile};
 use crate::error::{Result, RsbError};
-use crate::rsg::types::{Part0Info, Part1Info, RSG_MAGIC, RsgPayload, UnpackedFile};
+use crate::rsg::types::{GeneralPayload, RSG_MAGIC, RsgPayload, TexturePayload, UnpackedFile};
 use crate::rsg::zlib::{RSG_DATA_ALIGNMENT, RSG_ZLIB_LEVEL, padding_for_data_len};
-use crate::schema::file_list::write_entries;
+use crate::schema::dictionary::write_entries;
 use byteorder::{LE, WriteBytesExt};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::{Seek, SeekFrom, Write};
 
-const FILE_LIST_OFFSET: u32 = 0x5c;
+const DIRECTORY_OFFSET: u32 = super::RsgHeader::IOS_V4_MIN_INFORMATION_SIZE as u32;
 const ZEROS: [u8; RSG_DATA_ALIGNMENT] = [0; RSG_DATA_ALIGNMENT];
 
 fn too_large() -> RsbError {
@@ -102,43 +102,36 @@ pub(crate) fn pack_indexed(
     // Plan once. Both the directory offsets and the actual payload writer
     // must follow the same order. The trie sorts its own keys independently.
     let mut body = files.iter().enumerate().collect::<Vec<_>>();
-    body.sort_by_key(|(_, file)| {
-        if file.is_part1 {
-            Some(file.part1_info.as_ref().map_or(0, |p| p.id))
-        } else {
-            None
-        }
-    });
+    body.sort_by_key(|(_, file)| file.texture.as_ref().map(|p| p.local_texture_index));
     let mut previous_id = None;
     let mut sizes = [0_u32; 2];
     let mut entries = Vec::with_capacity(files.len());
     for &(index, file) in &body {
         let len = file.data.len();
         let size = u32::try_from(len).map_err(|_| too_large())?;
-        let total = &mut sizes[usize::from(file.is_part1)];
+        let total = &mut sizes[usize::from(file.texture.is_some())];
         let offset = *total;
         let padding = padding_for_data_len(len)? as u32;
         *total = offset
             .checked_add(size)
             .and_then(|n| n.checked_add(padding))
             .ok_or_else(too_large)?;
-        let payload = if file.is_part1 {
-            let info = file
-                .part1_info
-                .as_ref()
-                .ok_or_else(|| RsbError::MissingPart1Info(file.path.clone()))?;
-            if previous_id.replace(info.id) == Some(info.id) {
-                return Err(RsbError::Other(format!("duplicate texture ID {}", info.id)));
+        let payload = if let Some(info) = &file.texture {
+            if previous_id.replace(info.local_texture_index) == Some(info.local_texture_index) {
+                return Err(RsbError::Other(format!(
+                    "duplicate texture ID {}",
+                    info.local_texture_index
+                )));
             }
-            RsgPayload::Part1(Part1Info {
+            RsgPayload::Texture(TexturePayload {
                 offset,
                 size,
-                id: info.id,
+                local_texture_index: info.local_texture_index,
                 width: info.width,
                 height: info.height,
             })
         } else {
-            RsgPayload::Part0(Part0Info { offset, size })
+            RsgPayload::General(GeneralPayload { offset, size })
         };
         let name = paths
             .as_ref()
@@ -146,16 +139,17 @@ pub(crate) fn pack_indexed(
         entries.push((name, payload));
     }
     let start = writer.stream_position()?;
-    writer.write_all(&ZEROS[..FILE_LIST_OFFSET as usize])?;
+    writer.write_all(&ZEROS[..DIRECTORY_OFFSET as usize])?;
     write_entries(
         writer,
         entries.iter().map(|(path, payload)| (*path, payload)),
     )?;
-    let list_end = position(writer, start)?;
-    writer.write_all(&ZEROS[..padding_for_data_len(list_end as usize)?])?;
+    let directory_end = position(writer, start)?;
+    writer.write_all(&ZEROS[..padding_for_data_len(directory_end as usize)?])?;
     let general = position(writer, start)?;
-    let (ordinary, textures) = body.split_at(body.partition_point(|(_, file)| !file.is_part1));
-    let stored0 = write_partition(
+    let (ordinary, textures) =
+        body.split_at(body.partition_point(|(_, file)| file.texture.is_none()));
+    let general_stored = write_partition(
         writer,
         ordinary,
         RsgPart::General,
@@ -163,7 +157,7 @@ pub(crate) fn pack_indexed(
         sizes[0],
     )?;
     let texture = position(writer, start)?;
-    let stored1 = write_partition(
+    let texture_stored = write_partition(
         writer,
         textures,
         RsgPart::Texture,
@@ -172,16 +166,27 @@ pub(crate) fn pack_indexed(
     )?;
     let end = position(writer, start)?;
     writer.seek(SeekFrom::Start(start))?;
-    // file_offset is the aligned end of the index, the same as Part 0's start.
+    // information_size is the aligned end of the index, the same as the start of the general section.
     for value in [
-        RSG_MAGIC, version, 0, 0, flags, general, general, stored0, sizes[0], 0, texture, stored1,
+        RSG_MAGIC,
+        version,
+        0,
+        0,
+        flags,
+        general,
+        general,
+        general_stored,
+        sizes[0],
+        0,
+        texture,
+        texture_stored,
         sizes[1],
     ] {
         writer.write_u32::<LE>(value)?;
     }
     writer.seek(SeekFrom::Start(start + 72))?;
-    writer.write_u32::<LE>(list_end - FILE_LIST_OFFSET)?;
-    writer.write_u32::<LE>(FILE_LIST_OFFSET)?;
+    writer.write_u32::<LE>(directory_end - DIRECTORY_OFFSET)?;
+    writer.write_u32::<LE>(DIRECTORY_OFFSET)?;
     writer.seek(SeekFrom::Start(start + u64::from(end)))?;
     Ok(())
 }

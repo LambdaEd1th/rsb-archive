@@ -1,8 +1,5 @@
 use crate::PtxFormat;
 
-/// Compatibility alias. CPU and GPU consume the same resolved PTX format.
-pub type PtxGpuFormat = PtxFormat;
-
 #[derive(Debug, Clone, Copy)]
 pub struct PtxTextureDescriptor<'a> {
     pub data: &'a [u8],
@@ -24,7 +21,7 @@ pub enum DecodeBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeBackend {
     /// WGSL encoding, including any requested ASTC search passes.
-    ComputeFast,
+    Compute,
     /// Device limits required the CPU path, or no blocks needed encoding.
     CpuFallback,
 }

@@ -3,12 +3,12 @@ use crate::{RSG_DATA_ALIGNMENT, Result, Rsb, RsbError, io::fixed_name};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-/// An unchanged source range or an already encoded packet identified by its slot.
+/// An unchanged source range or an already encoded packet identified by its payload_slot.
 /// The length excludes any extra alignment padding supplied by the plan.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum RsbPacketSource {
     Original { offset: u64, length: usize },
-    Packed { slot: usize, length: usize },
+    Packed { payload_slot: usize, length: usize },
 }
 
 impl RsbPacketSource {
@@ -39,7 +39,9 @@ impl RsbSavePlan {
     /// `source_len` bounds unchanged ranges even when the manifest was already edited.
     pub fn build(metadata: Vec<u8>, source_len: u64, edit: &RsbPlanEdit) -> Result<Self> {
         let mut archive = Rsb::open(Cursor::new(metadata.as_slice()))?;
-        archive.header.metadata_length(metadata.len() as u64)?;
+        archive
+            .header
+            .validated_metadata_len(metadata.len() as u64)?;
         let infos = archive.read_rsg_info()?;
         let header = archive.header;
         Self::from_index(metadata, source_len, edit, &header, &infos)
@@ -50,10 +52,10 @@ impl RsbSavePlan {
         source_len: u64,
         edit: &RsbPlanEdit,
         header: &crate::RsbHeader,
-        infos: &[crate::RsgInfo],
+        infos: &[crate::RsgRecord],
     ) -> Result<Self> {
         let changes = validate::changes(header, infos, edit)?;
-        let index = Index::build(infos, edit, &changes)?;
+        let index = Index::build(header.pool_count, infos, edit, &changes)?;
         let Metadata {
             mut bytes, header, ..
         } = Metadata::build(metadata, infos, &index, &changes, edit)?;
@@ -63,7 +65,7 @@ impl RsbSavePlan {
             let mut info = row.info;
             let source = if let Some(payload) = row.payload {
                 RsbPacketSource::Packed {
-                    slot: payload.slot,
+                    payload_slot: payload.payload_slot,
                     length: payload.length,
                 }
             } else {
@@ -86,19 +88,31 @@ impl RsbSavePlan {
                 fixed_name(&mut record[..128], &info.name)?;
             }
             if changes.structural {
-                record[136..140].copy_from_slice(&info.pool_index.to_le_bytes());
-                record[196..200].copy_from_slice(&info.ptx_number.to_le_bytes());
-                record[200..204].copy_from_slice(&info.ptx_before_number.to_le_bytes());
+                record[136..140].copy_from_slice(&info.pool_index.0.to_le_bytes());
+                record[196..200].copy_from_slice(&info.texture_count.to_le_bytes());
+                record[200..204].copy_from_slice(&info.first_texture_index.to_le_bytes());
             }
-            if renamed
-                && let Ok(pool) = u32::try_from(info.pool_index)
-                && pool < header.autopool_number
+            let old = row.old.map(|i| &infos[i]);
+            let shared = old.is_some_and(|o| index.shared.contains(&o.pool_index));
+            if let Some(old) = old
+                && renamed
+                && !shared
+                && info.pool_index.0 < header.pool_count
             {
-                let record = header.pool_record_mut(&mut bytes, pool as usize)?;
-                fixed_name(&mut record[..128], &format!("{}_AutoPool", info.name))?;
+                let record = header.pool_record_mut(&mut bytes, info.pool_index.as_usize())?;
+                if crate::io::record_name(record)
+                    .eq_ignore_ascii_case(&format!("{}_AutoPool", old.name))
+                {
+                    fixed_name(&mut record[..128], &format!("{}_AutoPool", info.name))?;
+                }
             }
             if let Some(payload) = row.payload {
-                header.update_packet_metadata(&mut bytes, i, &info, &payload.header)?;
+                let sizing = if shared {
+                    crate::PoolSizing::GrowOnly
+                } else {
+                    crate::PoolSizing::Exact
+                };
+                header.update_packet_metadata(&mut bytes, i, &info, &payload.header, sizing)?;
             } else {
                 header.update_packet_range(&mut bytes, i, &info)?;
             }
@@ -131,9 +145,12 @@ impl RsbSavePlan {
                         return Err(invalid("source RSG was truncated during save"));
                     }
                 }
-                RsbPacketSource::Packed { slot, length } => {
+                RsbPacketSource::Packed {
+                    payload_slot,
+                    length,
+                } => {
                     let payload = packed
-                        .get(slot)
+                        .get(payload_slot)
                         .map(AsRef::as_ref)
                         .filter(|data| data.len() == length)
                         .ok_or_else(|| invalid("missing or resized prepared RSG"))?;

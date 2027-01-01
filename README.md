@@ -9,7 +9,7 @@ Toolkit UI, a CLI, or an aggregate SDK.
 
 ## Features
 
-- Read RSB headers, file lists, packet metadata, composites, auto pools, PTX
+- Read RSB headers, path dictionaries, packet records, composites, AutoPools, PTX
   metadata, and resource descriptions.
 - Represent the RSB/RSG Magic values as the semantic `rsb1`/`rsgp` FourCCs and
   encode them as little-endian `u32` values (`1bsr`/`pgsr` on disk).
@@ -17,8 +17,8 @@ Toolkit UI, a CLI, or an aggregate SDK.
 - Rebuild an existing RSB after adding, replacing, deleting, renaming, or
   recompressing files in its RSG packets while preserving unknown metadata and
   rewriting the resource/RSG indexes.
-- Add, remove, or replace complete Part-0 RSG packets while rebuilding packet,
-  resource-path, group, and auto-pool indices.
+- Add, remove, rename or replace RSG packets. Keep packet and pool indices
+  independent, including when multiple packets share one AutoPool.
 - Read and write standard zlib RSGs and PvZ2 China v4 Zstandard textures.
 - Decode and encode common PTX pixel formats, including ETC1, PVRTC, and ASTC.
 - Serialize public metadata types with Serde.
@@ -64,7 +64,8 @@ lookup tables and scratch buffers. Each pipeline is created on first use.
   and `height()` for logical dimensions. `PtxPreviewRenderer` clips sampling
   to this rectangle and preserves the aspect ratio.
 - Portable WGSL handles all 14 two-dimensional ASTC LDR footprints, ETC1
-  with its separate alpha planes, and PVRTC4 with or without A8.
+  with its separate alpha planes, PVRTC1 at 2 and 4 bpp, and separate A8
+  planes for PVRTC1 RGB and BGRA8.
 - `decode_payload` returns tightly packed RGBA8. `decode_preview` accepts a
   target width and height within the original image and applies a triangle
   filter before readback. GPU rounding can vary slightly across devices.
@@ -83,7 +84,7 @@ original payload available for CPU recovery if a device or mapping fails.
 
 Use `supported_optional_features(&adapter)` when requesting the WGPU device.
 CPU and compute ETC1 encoders score both block splits and the individual
-and differential modes with the same integer error metric. PVRTC1 4bpp
+and differential modes with the same integer error metric. PVRTC1
 decoders interpolate the RGB555 and A4 endpoints before expanding to RGBA8.
 
 `encode_fast_rgba8` uses the lowest ASTC effort. On devices with
@@ -97,9 +98,10 @@ efforts fall back to the requested CPU quality.
 
 CPU and GPU APIs use the same resolved `PtxFormat`. `Etc1A8` represents an
 uncompressed A8 plane, while `Etc1CompressedAlpha` represents a second ETC1
-grayscale plane. The compatibility fields `alpha_size` and `alpha_format`
-correspond to PvZ2 China's `additional_byte_count` and `scale`; they are not
-an alpha-codec enum.
+grayscale plane. Preserve `extra_word_10` and `extra_word_14` as the raw
+words at +0x10 and +0x14 when present. China v4 tables can store `(100, 0)`
+for both ASTC and linear textures. Only interpret a field as an alpha length
+when the source layout defines it that way.
 
 All CPU codec boundaries use RGBA8: `Rgba8Surface<'_>` borrows row-strided
 input bytes without copying, and decoders return `image::RgbaImage`. `Rgba8`
@@ -129,8 +131,8 @@ fn decode(
         height,
         PtxRsbMetadata {
             format_code: PtxFormatCode(147),
-            alpha_size: None,
-            alpha_format: Some(100),
+            extra_word_10: None,
+            extra_word_14: None,
             row_pitch: None,
             channel_order: ChannelOrder::Rgba,
         },
@@ -154,9 +156,8 @@ coordinates and a borrowed `Rgba8Surface` to `PtxEncoder::replace_etc1_region`.
 The returned PTX preserves unchanged 4×4 blocks in each ETC1 plane. Pixels
 sharing a modified block can change through lossy recompression. A8 updates
 are pixel-exact. Palette indices are packed most-significant bit first.
-When a new opacity requires expanding a compact palette, update the RSB
-additional byte count from the new payload's `alpha()` length if the table
-stores that field. Preserve the original format code and scale.
+If an edit grows a palette, update `extra_word_10` from the encoded alpha
+length only on layouts that store that length. Preserve `extra_word_14`.
 
 ## Read an RSB
 
@@ -177,19 +178,34 @@ fn main() -> rsb_archive::Result<()> {
 }
 ```
 
+### Packet, group and pool indices
+
+The path and packet dictionaries contain `PacketIndex` values. The composite
+name dictionary contains `CompositeIndex` values. `RsgRecord::pool_index`
+selects a pool, whose `slot_count` controls the number of runtime slots.
+`CompositeMember::matches` applies two filters. Zero matches any value.
+
+For extended iOS records the default readers use the texture count and first
+index at +0xC4 and +0xC8 and the group member count at +0x480. Use
+`TableLayout::EndRelative` with the explicit layout readers for variants
+that place these fields at the end. Structural edits require standard strides.
+
+`read_resource_index` reads just the outer dictionary. When it is absent
+or empty, `read_directory_index(&packets, source_len)` recovers paths from
+the RSG directories without decompressing the file data.
+
 ## Pack and unpack an RSG
 
 ```rust,no_run
-use rsb_archive::{Part1Extra, UnpackedFile, pack_rsg, unpack_rsg};
+use rsb_archive::{TextureEntryInfo, UnpackedFile, pack_rsg, unpack_rsg};
 use std::io::Cursor;
 
 fn main() -> rsb_archive::Result<()> {
     let files = vec![UnpackedFile {
         path: "IMAGES/EXAMPLE.PTX".into(),
         data: vec![0; 16],
-        is_part1: true,
-        part1_info: Some(Part1Extra {
-            id: 0,
+        texture: Some(TextureEntryInfo {
+            local_texture_index: 0,
             width: 2,
             height: 2,
         }),
@@ -206,12 +222,15 @@ fn main() -> rsb_archive::Result<()> {
 }
 ```
 
+`RsgHeader::PARSED_PREFIX_SIZE` is 80 bytes. The iOS v4 information area
+needs at least 92 bytes. Use `directory_range` to locate the actual directory.
+
 `pack_rsg` uses the standard two-bit compression flags. A compressed general
 section includes a padded zlib stream even when empty. Empty texture sections
 have no stream. RSG zlib uses level 9. The generic `compress_zlib` helper
 continues to use level 6.
 
-| Flag | Part 0 | Part 1 |
+| Flag | General | Texture |
 | --- | --- | --- |
 | `0` | raw | raw |
 | `1` | raw | zlib |
@@ -220,8 +239,8 @@ continues to use level 6.
 
 ### PvZ2 China v4
 
-Resolve the profile once per archive. In `RsgProfile::China`, Part 0 is raw
-and the entire flag selects Part 1 storage. Values `0`, `1` and `2` mean
+Resolve the profile once per archive. In `RsgProfile::China`, the general section is raw
+and the entire flag selects texture storage. Values `0`, `1` and `2` mean
 raw, zlib and Zstandard respectively. Zstandard sections contain one frame
 followed by zero padding to 4096 bytes. Padding can make the stored size
 equal to or greater than the decoded size.
@@ -255,7 +274,7 @@ Use `section.codec` to distinguish raw, zlib and Zstandard data.
 A standalone flag-2 RSG with only ordinary files is ambiguous. Automatic
 reads default to standard storage without a positive marker. Use
 `unpack_rsg_with_profile` or `unpack_rsg_bytes_with_profile` for known China
-packets. Use `pack_rsg_with_profile` and `RsbArchiveEdit::prepare_with_profile`
+packets. Use `pack_rsg_with_profile` and `RsbArchiveEdit::prepare_indexed`
 for writes. `rebuild_rsb` detects the source profile, and
 `rebuild_rsb_with_profile` accepts an explicit choice.
 
@@ -264,6 +283,8 @@ for writes. `rebuild_rsb` detects the source profile, and
 `rebuild_rsb` and `rebuild_rsb_with_profile` use the source directory’s case
 and separator conventions for both dictionaries. To prepare edits separately,
 use `RsbResourceKeys::new(&index)` and `RsbArchiveEdit::prepare_indexed`.
+For empty dictionaries new names default to ASCII uppercase and new paths
+use backslashes. New paths must fit in 1023 single-byte characters.
 Standalone packers write the keys supplied by the caller.
 
 Full unpacking returns files in physical order. Keep ordinary files in that
@@ -273,7 +294,8 @@ directly, so they keep their original compressed bytes.
 
 Use `PtxFormat::rsb_pitch(width, pitch)` after resolving the platform format.
 Zero requests a default. Linear rows retain valid padding. For 64 pixels,
-ASTC 5×5 uses 208, PVRTC4 uses 32 and iOS PVRTC4 + A8 uses 256. Code 30
+ASTC 5×5 uses 208, PVRTC1 2 bpp uses 16, PVRTC1 4 bpp uses 32 and iOS
+codes 148 and 149 use 256. Code 30
 can also represent ETC1 palette data, which has no such PVRTC rule.
 
 ## Read a single RSG entry
@@ -311,71 +333,82 @@ use `RsgEntry::bytes` for each file.
 
 `rebuild_rsb` copies unedited packets byte-for-byte and rebuilds only the
 packets supplied through `RsbArchiveEdit`. It also writes new resource and RSG
-path dictionaries, packet offsets, auto-pool sizes, and optional fixed-index
-PTX metadata:
+path dictionaries, packet offsets, AutoPool capacities and PTX metadata.
+This example replaces a general file in the first packet.
 
 ```rust,no_run
 use rsb_archive::{
-    Rsb, RsbArchiveEdit, RsgHeader, RsgPacketEdit, rebuild_rsb, unpack_rsg,
+    Rsb, RsbArchiveEdit, RsbError, RsgHeader, RsgPacketEdit, rebuild_rsb_with_profile,
+    unpack_rsg_bytes_with_profile,
 };
 use std::io::Cursor;
 
 fn replace_first_file(source: &[u8]) -> rsb_archive::Result<Vec<u8>> {
     let mut archive = Rsb::open(Cursor::new(source))?;
-    let info = archive.read_rsg_info()?.remove(0);
-    let raw = archive.extract_packet(&info)?;
-    let header = RsgHeader::read_from(&mut Cursor::new(&raw))?;
-    let mut files = unpack_rsg(&mut Cursor::new(raw))?;
+    let rows = archive.read_rsg_info()?;
+    let profile = archive.rsg_profile(&rows)?;
+    let info = rows.first().ok_or_else(|| RsbError::Other("no packets".into()))?;
+    let raw = archive.extract_packet(info)?;
+    let header = RsgHeader::read_from(&mut &raw[..])?.with_profile(profile)?;
+    let mut files = unpack_rsg_bytes_with_profile(&raw, profile)?;
     let original_paths = files.iter().map(|file| file.path.clone()).collect();
-    files[0].data = b"replacement data".to_vec();
+    let file = files.iter_mut().find(|f| f.texture.is_none())
+        .ok_or_else(|| RsbError::Other("no general file".into()))?;
+    file.data = b"replacement data".to_vec();
 
-    rebuild_rsb(
+    rebuild_rsb_with_profile(
         source,
         &RsbArchiveEdit {
             packets: vec![RsgPacketEdit {
                 packet_index: 0,
                 original_paths,
-                name: info.name,
+                name: info.name.clone(),
                 version: header.version,
                 compression_flags: header.flags,
                 files,
             }],
-            ptx_infos: None,
             ..Default::default()
         },
+        profile,
     )
 }
 ```
 
-Part-1 textures can be added or removed. Local IDs in each edited packet must
-remain contiguous from zero, and `RsbArchiveEdit::ptx_infos` must contain the
-complete resized global metadata table. The rebuild recalculates every packet's
-PTX count and global begin index. Dimensions, format, pitch, additional byte
-count, and scale are stored in the same table.
+Use `RsgRecord::global_texture_index(local)` to resolve each texture within
+its own packet. Validate incoming dimensions, pitch and bytes against
+`RsbPtxInfo::validate_texture`. Supply a matching packet and the complete
+`ptx_infos` table when changing a layout or adding textures. Local IDs must
+be contiguous from zero. An unknown format can pass through unchanged.
 
-Complete RSG additions use `RsgPacketAddition`, optionally with an
-`RsgPacketGroup` placement, while `RsbArchiveEdit::removed_packets` contains
-original packet indices to delete. New RSG packets may contain Part-1 textures
-when their metadata is included at the end of `ptx_infos`. Removing a complete
-original RSG also removes its global Part-1 metadata range automatically and
-reindexes the remaining packet, texture, resource, autopool, and composite
-records. A custom `ptx_infos` table is only required when the same rebuild also
-adds textures or otherwise changes retained packet texture counts.
+Use `RsgPacketAddition` with an optional `RsgPacketGroup` to append a packet.
+`removed_packets` contains original row numbers. Rebuilding remaps surviving
+references and drops the removed packet's texture range. Shared pools keep
+their names, slot counts and reserved capacities and can grow as needed.
 
 ### Plan a streaming save
 
-Call `RsbHeader::metadata_length` to validate the source prefix. Use
-`RsbArchiveEdit::prepare` to encode edits once, or describe existing
+Call `RsbHeader::validated_metadata_len` to validate the source prefix. Use
+`RsbArchiveEdit::prepare_indexed` to encode edits once, or describe existing
 packed bytes with `PackedRsgInfo::from_packet`. A `RsgPlanEdit` with
 `payload: None` changes only the packet name. Pass the metadata prefix,
 source length and edits to `RsbSavePlan::build`. Write the plan to a
 separate destination using `write_to`. A browser can assemble the same
-ranges and packed slots as Blob slices, including each part's `padding()`.
+ranges and `payload_slot` values as Blob slices, including `padding()`.
+
+When a nonempty source lacks a path table, pass the complete original
+directory index as `RsbPlanEdit::directory_index` for content or structural
+edits. The planner retains the `0xFFFFFFFF` omission marker or reconstructs
+an ordinary empty table in full. For opaque textures, `TextureCopies::track`
+and `annotate` identify verified copies across edits. `rebuild_rsb` handles
+both cases automatically.
 
 Validate names before editing. The dictionary stores one byte per
 character and reserves zero as its terminator. `validate_dictionary_name`
 rejects characters outside that range. `validate_packet_name` also checks
-the derived AutoPool and optional simple group names.
+the derived AutoPool and optional simple group names. Feed pending changes
+to `PacketNames::validate` with `Rsb::read_name_tables` for the same checks
+as a save. Renames follow a matching one-member `_CompositeShell`. An
+independent group or dictionary alias keeps its own name.
 
 ## Compression helpers
 
@@ -461,7 +494,20 @@ fn encode(image: &RgbaImage) -> rsb_archive::Result<Vec<u8>> {
 The second argument controls whether alpha participates in the PVRTC endpoint
 and modulation search. `PtxEncoder` disables it automatically for the
 PVRTC+A8 format because that format stores an independent uncompressed alpha
-plane. Width and height must each be powers of two and at least four pixels.
+plane. Dimensions must be powers of two. The 4 bpp codec accepts dimensions
+from 4×4. Use `encode_pvrtc_2bpp_rgba8` for 2 bpp, starting at 16×8.
+
+| iOS code | Resolved format | Stored data |
+| --- | --- | --- |
+| 30 | `Pvrtc1Rgba4Bpp` | 4 bpp color with alpha |
+| 31 | `Pvrtc1Rgba2Bpp` | 2 bpp color with alpha |
+| 148 | `Pvrtc1Rgb4BppA8` | 4 bpp RGB followed by A8 |
+| 149 | `Bgra8A8` | Tight BGRA8 followed by A8 |
+
+For 149, the separate plane supplies opacity. Encoding a new image sets
+the embedded alpha to 255. Region edits preserve the original embedded
+bytes. Both 31 and 149 are based on client layout evidence and synthetic
+tests. Code 150 remains unresolved because the clients disagree on its size.
 
 The PvZ2 China PTX format codes follow Twinning's conversion map:
 

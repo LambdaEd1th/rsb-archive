@@ -21,28 +21,28 @@ impl RsbHeader {
                 u64::from(self.resource_path_section_size),
             ),
             (
-                &mut self.rsg_list_begin_offset,
-                u64::from(self.rsg_list_length),
+                &mut self.packet_name_index_offset,
+                u64::from(self.packet_name_index_size),
             ),
             (
-                &mut self.composite_info_begin_offset,
-                bytes(self.composite_number, self.composite_info_each_length),
+                &mut self.composite_table_offset,
+                bytes(self.composite_count, self.composite_record_stride),
             ),
             (
-                &mut self.composite_list_begin_offset,
-                u64::from(self.composite_list_length),
+                &mut self.composite_name_index_offset,
+                u64::from(self.composite_name_index_size),
             ),
             (
-                &mut self.rsg_info_begin_offset,
-                bytes(self.rsg_number, self.rsg_info_each_length),
+                &mut self.packet_table_offset,
+                bytes(self.packet_count, self.packet_record_stride),
             ),
             (
-                &mut self.autopool_info_begin_offset,
-                bytes(self.autopool_number, self.autopool_info_each_length),
+                &mut self.pool_table_offset,
+                bytes(self.pool_count, self.pool_record_stride),
             ),
             (
-                &mut self.ptx_info_begin_offset,
-                bytes(self.ptx_number, self.ptx_info_each_length),
+                &mut self.texture_table_offset,
+                bytes(self.texture_count, self.texture_record_stride),
             ),
         ]
     }
@@ -50,14 +50,14 @@ impl RsbHeader {
     /// Older editors sometimes appended tables after the string pool. In that
     /// case keep the entire old prefix instead of cutting through a live index.
     pub(super) fn manifest_boundary(&self, metadata: &[u8]) -> Result<usize> {
-        let length = self.metadata_length(metadata.len() as u64)?;
+        let length = self.validated_metadata_len(metadata.len() as u64)?;
         let mut boundary = length;
-        if self.part1_begin_offset != 0 {
-            let start = self.part1_begin_offset as usize;
+        if self.manifest_groups_offset != 0 {
+            let start = self.manifest_groups_offset as usize;
             if start < self.prefix()
-                || self.part1_begin_offset > self.part2_begin_offset
-                || self.part2_begin_offset > self.part3_begin_offset
-                || self.part3_begin_offset as usize > length
+                || self.manifest_groups_offset > self.manifest_resources_offset
+                || self.manifest_resources_offset > self.manifest_strings_offset
+                || self.manifest_strings_offset as usize > length
             {
                 return Err(RsbError::Other("invalid RSB manifest boundaries".into()));
             }
@@ -123,7 +123,7 @@ impl RsbHeader {
             *offset = size(packed.len())?;
             packed.extend_from_slice(data);
         }
-        if self.part1_begin_offset != 0 {
+        if self.manifest_groups_offset != 0 {
             packed.resize(packed.len().max(boundary), 0);
         }
         *bytes = packed;
@@ -159,7 +159,7 @@ impl RsbHeader {
         let mut bytes = output.into_inner();
         header.information_section_size = size(bytes.len())?;
         if header.version >= 4 {
-            header.information_without_manifest_section_size = header.part1_begin_offset;
+            header.information_without_manifest_section_size = header.manifest_groups_offset;
         }
         header.patch_header(&mut bytes)?;
         Ok(bytes)

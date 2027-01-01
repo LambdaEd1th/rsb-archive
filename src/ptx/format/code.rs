@@ -27,9 +27,12 @@ pub enum PtxFormat {
     Rgba4444Block,
     Rgb565Block,
     Rgba5551Block,
-    Pvrtc4BppRgba,
+    Pvrtc1Rgba4Bpp,
+    Pvrtc1Rgba2Bpp,
     Etc1,
-    Pvrtc4BppRgbaA8,
+    Pvrtc1Rgb4BppA8,
+    /// iOS 149: tightly packed BGRA8 color, then a separate A8 texture.
+    Bgra8A8,
     /// ETC1 color followed by an uncompressed A8 plane.
     Etc1A8,
     /// ETC1 color followed by a second ETC1-compressed grayscale plane.
@@ -70,12 +73,11 @@ impl PtxFormat {
         }
     }
 
-    /// Compatibility helper retained for callers of the original API.
-    pub const fn bpp(&self) -> u32 {
-        match self.bytes_per_pixel() {
-            Some(value) => value,
-            None => 0,
-        }
+    pub const fn is_pvrtc1(self) -> bool {
+        matches!(
+            self,
+            Self::Pvrtc1Rgba2Bpp | Self::Pvrtc1Rgba4Bpp | Self::Pvrtc1Rgb4BppA8
+        )
     }
 
     pub const fn is_etc1(self) -> bool {
@@ -83,6 +85,11 @@ impl PtxFormat {
             self,
             Self::Etc1 | Self::Etc1A8 | Self::Etc1CompressedAlpha | Self::Etc1Palette
         )
+    }
+
+    /// Regions can be edited without recompressing surrounding pixels.
+    pub const fn supports_packed_edit(self) -> bool {
+        self.bytes_per_pixel().is_some() || self.is_tiled() || matches!(self, Self::Bgra8A8)
     }
 
     pub const fn is_tiled(self) -> bool {
@@ -127,9 +134,11 @@ impl From<i32> for PtxFormat {
             21 => Self::Rgba4444Block,
             22 => Self::Rgb565Block,
             23 => Self::Rgba5551Block,
-            30 => Self::Pvrtc4BppRgba,
+            30 => Self::Pvrtc1Rgba4Bpp,
+            31 => Self::Pvrtc1Rgba2Bpp,
             147 => Self::Etc1,
-            148 => Self::Pvrtc4BppRgbaA8,
+            148 => Self::Pvrtc1Rgb4BppA8,
+            149 => Self::Bgra8A8,
             160 => Self::Astc {
                 block_width: 4,
                 block_height: 4,

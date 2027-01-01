@@ -36,7 +36,7 @@ pub fn validate_dictionary_name(value: &str) -> Result<()> {
 
 pub(crate) fn validate_storage_name(value: &str) -> Result<()> {
     validate_dictionary_name(value)?;
-    if value.len() >= NAME_BYTES {
+    if value.chars().count() >= NAME_BYTES {
         return Err(RsbError::Other(format!(
             "RSB name {value:?} exceeds {} bytes",
             NAME_BYTES - 1

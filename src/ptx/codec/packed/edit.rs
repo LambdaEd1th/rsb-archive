@@ -4,7 +4,9 @@ use super::{
     PackedPixelFormat,
     tiled::{TILE_HEIGHT, TILE_WIDTH},
 };
-use crate::ptx::{PtxDescriptor, PtxEncodeOptions, PtxPayload, PtxResult, Rgba8Surface};
+use crate::ptx::{
+    ChannelOrder, PtxDescriptor, PtxEncodeOptions, PtxFormat, PtxPayload, PtxResult, Rgba8Surface,
+};
 
 pub(crate) struct PackedEdit<'a> {
     original: &'a [u8],
@@ -30,14 +32,22 @@ impl<'a> PackedEdit<'a> {
             x,
             y,
             width: patch.width(),
-            format: PackedPixelFormat::from_ptx(descriptor.format)?,
+            format: if descriptor.format == PtxFormat::Bgra8A8 {
+                PackedPixelFormat::Rgba8888
+            } else {
+                PackedPixelFormat::from_ptx(descriptor.format)?
+            },
         })
     }
 
     pub fn options(&self) -> PtxEncodeOptions {
         // Encode a tight, linear patch even for a tiled destination.
         let mut options = PtxEncodeOptions::new((self.format as i32).into());
-        options.channel_order = self.descriptor.channel_order;
+        options.channel_order = if self.descriptor.format == PtxFormat::Bgra8A8 {
+            ChannelOrder::Bgra
+        } else {
+            self.descriptor.channel_order
+        };
         options
     }
 
@@ -47,6 +57,16 @@ impl<'a> PackedEdit<'a> {
         let bpp = self.format.byte_len();
         for (dy, row) in patch.chunks_exact(self.width as usize * bpp).enumerate() {
             let y = self.y + dy as u32;
+            if d.format == PtxFormat::Bgra8A8 {
+                let alpha = d.width as usize * d.height as usize * 4;
+                let first = y as usize * d.width as usize + self.x as usize;
+                for (i, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let offset = (first + i) * 4;
+                    data[offset..offset + 3].copy_from_slice(&pixel[..3]);
+                    data[alpha + first + i] = pixel[3];
+                }
+                continue;
+            }
             if !d.format.is_tiled() {
                 let pitch = d.row_pitch.unwrap_or(d.width * bpp as u32);
                 let offset = y as usize * pitch as usize + self.x as usize * bpp;

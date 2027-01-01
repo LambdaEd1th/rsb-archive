@@ -34,7 +34,8 @@ impl Job<'_> {
     pub(super) fn plan(&self, mut d: PtxDescriptor) -> Result<Option<Strip>> {
         let alignment = match d.format {
             PtxFormat::Astc { block_height, .. } => block_height,
-            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8 => 4,
+            PtxFormat::Pvrtc1Rgba2Bpp => 8,
+            PtxFormat::Pvrtc1Rgba4Bpp | PtxFormat::Pvrtc1Rgb4BppA8 => 4,
             f if f.is_etc1() => 4,
             f if f.is_tiled() => 32,
             _ => 1,
@@ -123,13 +124,14 @@ impl Job<'_> {
                     passes.push(block(Kernel::EncodeEtc1, 4, 4, offset, 2));
                 }
             }
-            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8 => {
-                let flags = u32::from(self.include_alpha && d.format == PtxFormat::Pvrtc4BppRgba);
-                passes.push(block(Kernel::EncodePvrtcEndpoints, 4, 4, 0, flags));
-                passes.push(block(Kernel::EncodePvrtcModulation, 4, 4, 0, flags));
+            f if f.is_pvrtc1() => {
+                let bw = if f == PtxFormat::Pvrtc1Rgba2Bpp { 8 } else { 4 };
+                let flags = u32::from(self.include_alpha && f != PtxFormat::Pvrtc1Rgb4BppA8);
+                passes.push(block(Kernel::EncodePvrtcEndpoints, bw, 4, 0, flags));
+                passes.push(block(Kernel::EncodePvrtcModulation, bw, 4, 0, flags));
             }
             _ => {
-                let words = storage_size as u32 / 4;
+                let words = usize_to_u32(layout.color.end)?.div_ceil(4);
                 let params = PackedParams::new(d, stride)?;
                 let words_per_row = params.pitch.div_ceil(4);
                 passes.push(Pass {
@@ -141,7 +143,7 @@ impl Job<'_> {
         }
 
         let alpha = match d.format {
-            PtxFormat::Etc1A8 | PtxFormat::Pvrtc4BppRgbaA8 => Some((4, 1)),
+            PtxFormat::Etc1A8 | PtxFormat::Pvrtc1Rgb4BppA8 | PtxFormat::Bgra8A8 => Some((4, 1)),
             PtxFormat::Etc1Palette => Some((8, 3)),
             _ => None,
         };

@@ -1,5 +1,5 @@
 use rsb_archive::{
-    Part1Extra, RsbError, RsgCodec, RsgDirectory, RsgHeader, RsgInfo, RsgPart, RsgProfile,
+    RsbError, RsgCodec, RsgDirectory, RsgHeader, RsgPart, RsgProfile, RsgRecord, TextureEntryInfo,
     UnpackedFile, compress_rsg_zstd, compress_zlib, decompress_rsg_zstd, pack_rsg_with_profile,
     unpack_rsg, unpack_rsg_bytes, unpack_rsg_bytes_with_profile, unpack_rsg_with_profile,
 };
@@ -9,8 +9,7 @@ fn general() -> UnpackedFile {
     UnpackedFile {
         path: "DATA/SAMPLE.BIN".into(),
         data: compress_zlib(b"already compressed").unwrap(),
-        is_part1: false,
-        part1_info: None,
+        texture: None,
     }
 }
 
@@ -18,9 +17,8 @@ fn texture(size: usize) -> UnpackedFile {
     UnpackedFile {
         path: "IMAGES/A.PTX".into(),
         data: vec![0xa5; size],
-        is_part1: true,
-        part1_info: Some(Part1Extra {
-            id: 0,
+        texture: Some(TextureEntryInfo {
+            local_texture_index: 0,
             width: 16,
             height: 16,
         }),
@@ -33,16 +31,16 @@ fn pack(files: &[UnpackedFile], profile: RsgProfile, flags: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-fn info(packet: &[u8], offset: u32) -> RsgInfo {
+fn info(packet: &[u8], offset: u32) -> RsgRecord {
     let header = RsgHeader::from_packet(packet).unwrap();
-    RsgInfo {
+    RsgRecord {
         name: "SAMPLE".into(),
         rsg_offset: offset,
         rsg_length: packet.len() as u32,
-        pool_index: 0,
-        ptx_number: u32::from(header.part1_size != 0),
-        ptx_before_number: 0,
-        packet_head_info: Some(header.descriptor_fields().to_vec()),
+        pool_index: rsb_archive::PoolIndex(0),
+        texture_count: u32::from(header.texture_decoded_size != 0),
+        first_texture_index: 0,
+        packet_descriptor: Some(header.descriptor()),
     }
 }
 
@@ -63,7 +61,7 @@ fn china_modes_keep_general_files_flat_and_choose_the_texture_codec() {
         for file in files {
             let entry = dir.find(&file.path).unwrap();
             let range = entry.direct_range(&header, packet.len()).unwrap();
-            assert_eq!(range.is_some(), !file.is_part1 || flags == 0);
+            assert_eq!(range.is_some(), file.texture.is_none() || flags == 0);
             assert_eq!(
                 entry
                     .read_file(&mut source, 13, packet.len(), &header)
@@ -128,8 +126,8 @@ fn standard_flag_two_and_damaged_zlib_do_not_turn_into_china_packets() {
     let header = RsgHeader::from_packet(&packet).unwrap();
     assert_eq!(header.section(RsgPart::Texture).codec, RsgCodec::Raw);
     assert_eq!(header.section(RsgPart::General).codec, RsgCodec::Zlib);
-    assert_eq!(header.part0_size, header.part0_zlib);
-    packet[header.part0_offset as usize] = 0;
+    assert_eq!(header.general_decoded_size, header.general_stored_size);
+    packet[header.general_offset as usize] = 0;
     assert!(unpack_rsg_bytes(&packet).is_err());
 }
 
@@ -142,7 +140,7 @@ fn rejects_unsupported_china_headers_and_short_general_sections() {
     assert!(out.into_inner().is_empty());
     let packet = pack(&[general()], RsgProfile::China, 2);
     let mut header = RsgHeader::from_packet(&packet).unwrap();
-    header.part0_zlib -= 1;
+    header.general_stored_size -= 1;
     assert!(header.with_profile(RsgProfile::China).is_err());
 }
 
@@ -217,7 +215,7 @@ fn larger_incompressible_textures_are_still_encoded_and_probed_with_a_bounded_re
 fn unreadable_candidates_and_non_rton_manifests_do_not_mask_valid_packets() {
     let tex = pack(&[texture(512)], RsgProfile::China, 2);
     let mut broken = tex.clone();
-    let start = RsgHeader::from_packet(&tex).unwrap().part1_offset as usize;
+    let start = RsgHeader::from_packet(&tex).unwrap().texture_offset as usize;
     broken[start] = 0;
     let mut infos = vec![info(&broken, 0), info(&tex, broken.len() as u32)];
     let data = [broken, tex].concat();
@@ -227,7 +225,7 @@ fn unreadable_candidates_and_non_rton_manifests_do_not_mask_valid_packets() {
         RsgProfile::detect(&mut reader, 4, &infos, end).unwrap(),
         RsgProfile::China
     );
-    infos[1].packet_head_info = Some(vec![0; 32]);
+    infos[1].packet_descriptor = Some(Default::default());
     assert_eq!(
         RsgProfile::detect(&mut reader, 4, &infos, end).unwrap(),
         RsgProfile::Standard

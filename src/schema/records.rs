@@ -1,5 +1,5 @@
 //! Shared layout of the RSG and AutoPool records used by archive and patch writers.
-use crate::{Result, RsbError, RsbHeader, RsgHeader, RsgInfo};
+use crate::{Result, RsbError, RsbHeader, RsgHeader, RsgRecord};
 
 pub(crate) const NAME_BYTES: usize = 128;
 pub(crate) const RSG_STRIDE: usize = 204;
@@ -7,9 +7,14 @@ pub(crate) const POOL_STRIDE: usize = 152;
 pub(crate) const COMPOSITE_STRIDE: usize = 1156;
 
 impl RsbHeader {
+    /// PvZ2 uses this sentinel to opt out of a global path dictionary.
+    pub fn omits_resource_index(&self) -> bool {
+        self.resource_path_section_offset == u32::MAX
+    }
+
     /// Validate the bounded prefix used to open an archive without reading payloads.
     /// A host may impose a smaller memory budget or use a buffered stream instead.
-    pub fn metadata_length(&self, source_len: u64) -> Result<usize> {
+    pub fn validated_metadata_len(&self, source_len: u64) -> Result<usize> {
         let len = u64::from(self.information_section_size);
         let prefix = if self.version >= 4 { 112 } else { 108 };
         if len < prefix || len > source_len {
@@ -24,17 +29,45 @@ impl RsbHeader {
                 1,
             ),
             (
+                "packet name",
+                self.packet_name_index_offset,
+                self.packet_name_index_size,
+                1,
+                1,
+            ),
+            (
+                "composite name",
+                self.composite_name_index_offset,
+                self.composite_name_index_size,
+                1,
+                1,
+            ),
+            (
+                "composite",
+                self.composite_table_offset,
+                self.composite_count,
+                self.composite_record_stride,
+                132,
+            ),
+            (
+                "AutoPool",
+                self.pool_table_offset,
+                self.pool_count,
+                self.pool_record_stride,
+                136,
+            ),
+            (
                 "RSG",
-                self.rsg_info_begin_offset,
-                self.rsg_number,
-                self.rsg_info_each_length,
+                self.packet_table_offset,
+                self.packet_count,
+                self.packet_record_stride,
                 180,
             ),
             (
                 "PTX",
-                self.ptx_info_begin_offset,
-                self.ptx_number,
-                self.ptx_info_each_length,
+                self.texture_table_offset,
+                self.texture_count,
+                self.texture_record_stride,
                 16,
             ),
         ] {
@@ -51,19 +84,29 @@ impl RsbHeader {
 
     /// Layouts in which packet and texture counts can be changed losslessly.
     pub fn supports_structural_edits(&self) -> bool {
-        self.rsg_info_each_length as usize == RSG_STRIDE
-            && (self.composite_number == 0
-                || self.composite_info_each_length as usize == COMPOSITE_STRIDE)
-            && self.autopool_info_each_length as usize == POOL_STRIDE
+        self.packet_record_stride as usize == RSG_STRIDE
+            && (self.composite_count == 0
+                || self.composite_record_stride as usize == COMPOSITE_STRIDE)
+            && self.pool_record_stride as usize == POOL_STRIDE
     }
 }
 
-impl RsgInfo {
+impl RsgRecord {
+    /// Resolve an RSG directory ID within this packet's own global range.
+    pub fn global_texture_index(&self, local: u32) -> Option<usize> {
+        if local >= self.texture_count {
+            return None;
+        }
+        self.first_texture_index
+            .checked_add(local)
+            .map(|i| i as usize)
+    }
+
     /// Check a single packet independently so a damaged entry need not hide its siblings.
     pub fn packet_range(&self, source_len: u64) -> Result<std::ops::Range<u64>> {
         let start = u64::from(self.rsg_offset);
         let end = start + u64::from(self.rsg_length);
-        if (self.rsg_length as usize) < RsgHeader::SIZE || end > source_len {
+        if (self.rsg_length as usize) < RsgHeader::PARSED_PREFIX_SIZE || end > source_len {
             return Err(RsbError::Other(format!(
                 "RSG {} lies outside the source archive",
                 self.name
@@ -92,29 +135,6 @@ fn record_mut(
         .ok_or_else(|| RsbError::Other("RSB record exceeds the metadata region".into()))
 }
 
-impl RsgHeader {
-    /// Fields mirrored in a standard 204-byte RSG record, starting at byte 140.
-    /// The RSG's reserved word at 36 is a second Part 0 size in the RSB.
-    pub fn descriptor_fields(&self) -> [u8; 36] {
-        let mut data = [0; 36];
-        let fields = [
-            self.flags,
-            self.file_offset,
-            self.part0_offset,
-            self.part0_zlib,
-            self.part0_size,
-            self.part0_size,
-            self.part1_offset,
-            self.part1_zlib,
-            self.part1_size,
-        ];
-        for (word, value) in data.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
-            word.copy_from_slice(&value.to_le_bytes());
-        }
-        data
-    }
-}
-
 impl RsbHeader {
     pub(crate) fn rsg_record_mut<'a>(
         &self,
@@ -123,9 +143,9 @@ impl RsbHeader {
     ) -> Result<&'a mut [u8]> {
         record_mut(
             metadata,
-            self.rsg_info_begin_offset,
-            self.rsg_info_each_length,
-            self.rsg_number,
+            self.packet_table_offset,
+            self.packet_record_stride,
+            self.packet_count,
             index,
             180,
         )
@@ -138,9 +158,9 @@ impl RsbHeader {
     ) -> Result<&'a mut [u8]> {
         record_mut(
             metadata,
-            self.autopool_info_begin_offset,
-            self.autopool_info_each_length,
-            self.autopool_number,
+            self.pool_table_offset,
+            self.pool_record_stride,
+            self.pool_count,
             index,
             136,
         )
@@ -151,7 +171,7 @@ impl RsbHeader {
         &self,
         metadata: &mut [u8],
         index: usize,
-        info: &RsgInfo,
+        info: &RsgRecord,
     ) -> Result<()> {
         write_packet_range(self.rsg_record_mut(metadata, index)?, info);
         Ok(())
@@ -163,31 +183,38 @@ impl RsbHeader {
         &self,
         metadata: &mut [u8],
         index: usize,
-        info: &RsgInfo,
+        info: &RsgRecord,
         packet: &RsgHeader,
+        sizing: crate::PoolSizing,
     ) -> Result<()> {
         let record = self.rsg_record_mut(metadata, index)?;
         write_packet_range(record, info);
-        let fields = packet.descriptor_fields();
+        let fields = packet.descriptor();
         // Short records end in their two PTX indices and may omit the last size.
         let length = if record.len() >= 184 { 36 } else { 32 };
-        record[140..140 + length].copy_from_slice(&fields[..length]);
-        if let Ok(pool_index) = u32::try_from(info.pool_index)
-            && pool_index < self.autopool_number
-        {
-            let pool = self.pool_record_mut(metadata, pool_index as usize)?;
-            let part0_end = packet
-                .part0_offset
-                .checked_add(packet.part0_size)
+        fields.write_to(&mut record[140..140 + length]);
+        if info.pool_index.0 < self.pool_count {
+            let pool = self.pool_record_mut(metadata, info.pool_index.as_usize())?;
+            let general_bytes = packet
+                .general_offset
+                .checked_add(packet.general_decoded_size)
                 .ok_or_else(|| RsbError::Other("RSG pool allocation exceeds u32".into()))?;
-            pool[128..132].copy_from_slice(&part0_end.to_le_bytes());
-            pool[132..136].copy_from_slice(&packet.part1_size.to_le_bytes());
+            for (field, needed) in pool[128..136]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip([general_bytes, packet.texture_decoded_size])
+            {
+                if sizing == crate::PoolSizing::Exact || u32::from_le_bytes(*field) < needed {
+                    *field = needed.to_le_bytes();
+                }
+            }
         }
         Ok(())
     }
 }
 
-fn write_packet_range(record: &mut [u8], info: &RsgInfo) {
+fn write_packet_range(record: &mut [u8], info: &RsgRecord) {
     record[128..132].copy_from_slice(&info.rsg_offset.to_le_bytes());
     record[132..136].copy_from_slice(&info.rsg_length.to_le_bytes());
 }

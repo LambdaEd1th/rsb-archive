@@ -5,7 +5,7 @@ use super::{
     RsgHeader, RsgPart,
     zstd::{FRAME_MAGIC, frame_size},
 };
-use crate::{Result, RsbError, RsgInfo};
+use crate::{Result, RsbError, RsgRecord};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -26,14 +26,6 @@ pub enum RsgCodec {
     Raw,
     Zlib,
     Zstd,
-}
-
-// See RsgHeader::descriptor_fields. Older short records lack a texture size.
-fn descriptor(info: &RsgInfo) -> Option<[u32; 9]> {
-    let words = info.packet_head_info.as_deref()?.first_chunk::<36>()?;
-    Some(std::array::from_fn(|i| {
-        u32::from_le_bytes(words.as_chunks::<4>().0[i])
-    }))
 }
 
 /// Bounded read plan shared by synchronous and range-based archive readers.
@@ -69,14 +61,19 @@ impl RsgProfile {
     /// Evidence available to a raw patch decoder before the target payload
     /// exists. Equal lengths and general-only packets are ambiguous. When the
     /// bytes are available, use [`Self::detect`] instead.
-    pub fn metadata_hint(version: u32, infos: &[RsgInfo]) -> Option<Self> {
+    pub fn metadata_hint(version: u32, infos: &[RsgRecord]) -> Option<Self> {
         if version != 4 {
             return Some(Self::Standard);
         }
         let mut hint = None;
-        for [flags, _, _, stored, size, _, _, tex_stored, tex_size] in
-            infos.iter().filter_map(descriptor)
-        {
+        for d in infos.iter().filter_map(|i| i.packet_descriptor) {
+            let Some(tex_size) = d.texture_decoded_size else {
+                continue;
+            };
+            let flags = d.flags;
+            let stored = d.general_stored_size;
+            let size = d.general_decoded_size;
+            let tex_stored = d.texture_stored_size;
             if flags == 3 || (flags == 2 && stored != size) {
                 return Some(Self::Standard);
             }
@@ -91,15 +88,23 @@ impl RsgProfile {
     /// Read each returned range until [`RsgProbe::check`] succeeds. Only
     /// small frames are inspected in full. Decoding always verifies the
     /// output size and padding, even for very large sections.
-    pub fn probes(version: u32, infos: &[RsgInfo], source_len: u64) -> Vec<RsgProbe> {
+    pub fn probes(version: u32, infos: &[RsgRecord], source_len: u64) -> Vec<RsgProbe> {
         if version != 4 {
             return Vec::new();
         }
         let mut probes = Vec::new();
         let mut manifest = None;
         for (index, info) in infos.iter().enumerate() {
-            let Some([2, _, general, stored, size, _, offset, tex_stored, tex_size]) =
-                descriptor(info)
+            let Some(crate::PacketDescriptor {
+                flags: 2,
+                general_offset: general,
+                general_stored_size: stored,
+                general_decoded_size: size,
+                texture_offset: offset,
+                texture_stored_size: tex_stored,
+                texture_decoded_size: Some(tex_size),
+                ..
+            }) = info.packet_descriptor
             else {
                 continue;
             };
@@ -143,13 +148,21 @@ impl RsgProfile {
     /// Include a small equal-length general partition as positive evidence
     /// for Standard. A file inside a raw China section can itself be a zlib
     /// stream, so check the full decoded length rather than just two bytes.
-    pub fn detection(version: u32, infos: &[RsgInfo], source_len: u64) -> RsgDetection {
+    pub fn detection(version: u32, infos: &[RsgRecord], source_len: u64) -> RsgDetection {
         let mut probes = Self::probes(version, infos, source_len);
         let mut fallback = Some(Self::Standard);
         if Self::metadata_hint(version, infos) != Some(Self::Standard) {
             let mut general = None;
             for (index, info) in infos.iter().enumerate() {
-                let Some([2, _, offset, stored, size, _, _, _, _]) = descriptor(info) else {
+                let Some(crate::PacketDescriptor {
+                    flags: 2,
+                    general_offset: offset,
+                    general_stored_size: stored,
+                    general_decoded_size: size,
+                    texture_decoded_size: Some(_),
+                    ..
+                }) = info.packet_descriptor
+                else {
                     continue;
                 };
                 if size == 0 || stored != size {
@@ -181,7 +194,7 @@ impl RsgProfile {
     pub fn detect_known(
         reader: &mut (impl Read + Seek),
         version: u32,
-        infos: &[RsgInfo],
+        infos: &[RsgRecord],
         source_len: u64,
     ) -> Result<Option<Self>> {
         let plan = Self::detection(version, infos, source_len);
@@ -213,7 +226,7 @@ impl RsgProfile {
     pub fn detect(
         reader: &mut (impl Read + Seek),
         version: u32,
-        infos: &[RsgInfo],
+        infos: &[RsgRecord],
         source_len: u64,
     ) -> Result<Self> {
         Ok(Self::detect_known(reader, version, infos, source_len)?.unwrap_or_default())
@@ -221,7 +234,7 @@ impl RsgProfile {
 }
 
 fn section_offset(packet: Range<u64>, offset: u32, stored: u32) -> Option<u64> {
-    if offset < RsgHeader::SIZE as u32 {
+    if offset < RsgHeader::PARSED_PREFIX_SIZE as u32 {
         return None;
     }
     let start = packet.start.checked_add(u64::from(offset))?;
@@ -267,15 +280,18 @@ impl RsgProbe {
     }
 
     pub(super) fn packet(header: &RsgHeader, packet: Range<u64>) -> Option<Self> {
-        if header.version != 4 || header.flags != 2 || header.part0_zlib != header.part0_size {
+        if header.version != 4
+            || header.flags != 2
+            || header.general_stored_size != header.general_decoded_size
+        {
             return None;
         }
         Self::texture(
             0,
             packet,
-            header.part1_offset,
-            header.part1_zlib,
-            header.part1_size,
+            header.texture_offset,
+            header.texture_stored_size,
+            header.texture_decoded_size,
         )
     }
 

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ptx::{
     AstcQuality, PtxDescriptor, PtxEncodeOptions, PtxEncoder, PtxFormat, PtxPayloadLayout,
-    Rgba8Surface, encode_pvrtc_4bpp_rgba8,
+    Rgba8Surface, encode_pvrtc_2bpp_rgba8, encode_pvrtc_4bpp_rgba8,
 };
 
 impl PtxGpuCodec {
@@ -89,10 +89,7 @@ impl PtxGpuCodec {
                 data.splice(strip.color_len..strip.color_len, header.iter().copied());
             }
             data
-        } else if matches!(
-            d.format,
-            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8
-        ) {
+        } else if d.format.is_pvrtc1() {
             if !self.fits_storage(layout.total_len as u64) {
                 return fallback();
             }
@@ -136,7 +133,7 @@ impl PtxGpuCodec {
         };
         Ok(GpuEncodedPtx {
             data,
-            backend: EncodeBackend::ComputeFast,
+            backend: EncodeBackend::Compute,
         })
     }
 }
@@ -248,7 +245,9 @@ fn cpu_fallback(
     options: PtxEncodeOptions,
     include_alpha: bool,
 ) -> Result<GpuEncodedPtx> {
-    let data = if options.format == PtxFormat::Pvrtc4BppRgba && !include_alpha {
+    let data = if options.format == PtxFormat::Pvrtc1Rgba2Bpp && !include_alpha {
+        encode_pvrtc_2bpp_rgba8(surface, false)?
+    } else if options.format == PtxFormat::Pvrtc1Rgba4Bpp && !include_alpha {
         encode_pvrtc_4bpp_rgba8(surface, false)?
     } else {
         PtxEncoder::encode_surface(surface, options)?

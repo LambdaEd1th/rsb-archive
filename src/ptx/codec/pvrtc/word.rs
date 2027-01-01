@@ -1,67 +1,69 @@
 use crate::ptx::color::{Rgba8, RgbaI32};
 
 #[derive(Clone, Copy, Default)]
-pub struct PvrTcPacket {
-    pub pvr_tc_word: u64,
+pub struct PvrtcWord {
+    pub bits: u64,
 }
 
-impl PvrTcPacket {
+impl PvrtcWord {
     pub fn new(word: u64) -> Self {
-        Self { pvr_tc_word: word }
+        Self { bits: word }
     }
 
     pub fn set_modulation_data(&mut self, value: u32) {
-        self.pvr_tc_word &= !0xFFFF_FFFF;
-        self.pvr_tc_word |= value as u64;
+        self.bits &= !0xFFFF_FFFF;
+        self.bits |= value as u64;
     }
 
     pub fn modulation_data(&self) -> u32 {
-        (self.pvr_tc_word & 0xFFFFFFFF) as u32
+        (self.bits & 0xFFFFFFFF) as u32
     }
 
-    pub fn set_use_punchthrough_alpha(&mut self, value: bool) {
-        self.pvr_tc_word &= !(1u64 << 32);
-        self.pvr_tc_word |= u64::from(value) << 32;
+    /// At 4 bpp this enables punch-through alpha. At 2 bpp it selects
+    /// interpolated checkerboard modulation instead of direct bits.
+    pub fn set_mode_bit(&mut self, value: bool) {
+        self.bits &= !(1u64 << 32);
+        self.bits |= u64::from(value) << 32;
     }
 
-    pub fn use_punchthrough_alpha(&self) -> bool {
-        ((self.pvr_tc_word >> 32) & 0b1) == 1
+    pub fn mode_bit(&self) -> bool {
+        ((self.bits >> 32) & 0b1) == 1
     }
 
     pub fn set_color_a(&mut self, value: i32) {
-        self.pvr_tc_word &= !(0x3FFFu64 << 33);
-        self.pvr_tc_word |= (value as u64 & 0x3FFF) << 33;
+        self.bits &= !(0x3FFFu64 << 33);
+        self.bits |= (value as u64 & 0x3FFF) << 33;
     }
 
     pub fn color_a(&self) -> i32 {
-        ((self.pvr_tc_word >> 33) & 0b11111111111111) as i32
+        ((self.bits >> 33) & 0b11111111111111) as i32
     }
 
     pub fn set_color_a_is_opaque(&mut self, value: bool) {
-        self.pvr_tc_word &= !(1u64 << 47);
-        self.pvr_tc_word |= u64::from(value) << 47;
+        self.bits &= !(1u64 << 47);
+        self.bits |= u64::from(value) << 47;
     }
 
     pub fn color_a_is_opaque(&self) -> bool {
-        ((self.pvr_tc_word >> 47) & 0b1) == 1
+        ((self.bits >> 47) & 0b1) == 1
     }
 
     pub fn set_color_b(&mut self, value: i32) {
-        self.pvr_tc_word &= !(0x7FFFu64 << 48);
-        self.pvr_tc_word |= (value as u64 & 0x7FFF) << 48;
+        self.bits &= !(0x7FFFu64 << 48);
+        self.bits |= (value as u64 & 0x7FFF) << 48;
     }
 
     pub fn color_b(&self) -> i32 {
-        ((self.pvr_tc_word >> 48) & 0b111111111111111) as i32
+        ((self.bits >> 48) & 0b111111111111111) as i32
     }
 
     pub fn set_color_b_is_opaque(&mut self, value: bool) {
-        self.pvr_tc_word &= !(1u64 << 63);
-        self.pvr_tc_word |= u64::from(value) << 63;
+        self.bits &= !(1u64 << 63);
+        self.bits |= u64::from(value) << 63;
     }
 
     pub fn color_b_is_opaque(&self) -> bool {
-        (self.pvr_tc_word >> 63) == 1
+        (self.bits >> 63) == 1
     }
 
     pub fn get_color_a_rgba(&self) -> RgbaI32 {

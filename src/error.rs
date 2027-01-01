@@ -10,8 +10,6 @@ pub enum RsbError {
     InvalidVersion(u32),
     #[error("Invalid compression flag: {0}")]
     InvalidCompression(u32),
-    #[error("Missing Part1 metadata for {0}")]
-    MissingPart1Info(String),
     #[error("UTF-8 error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
     #[error("Json error: {0}")]
@@ -32,6 +30,8 @@ pub enum RsbError {
     ZlibSizeMismatch { expected: usize, actual: usize },
     #[error("RSG Zstandard error: {0}")]
     Zstd(String),
+    #[error("RSB name {0} collides with another packet or composite group")]
+    NameConflict(String),
     #[error("Other: {0}")]
     Other(String),
     #[error("Deserialization error: {0}")]

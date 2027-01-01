@@ -40,7 +40,7 @@ fn reads_every_packed_layout_with_pitch_swizzle_and_partial_tiles() {
             return;
         };
         let (w, h) = (35, 33);
-        for code in (0..4).chain(21..24).chain(200..211) {
+        for code in (0..4).chain(21..24).chain([149]).chain(200..211) {
             let format = PtxFormat::from(code);
             assert!(format.supports_gpu_decode());
             for (pad, order) in [
@@ -359,5 +359,39 @@ fn resolved_etc1_planes_keep_their_meaning_on_a_hardware_device() {
             DecodeBackend::Compute
         );
         check_preview(&codec, &payload, 0).await;
+    });
+}
+
+#[test]
+fn decodes_two_bpp_mixed_modes_and_wraps_across_rectangular_edges() {
+    pollster::block_on(async {
+        let Some(codec) = codec(false, Default::default()).await else {
+            return;
+        };
+        for (w, h) in [(16, 8), (32, 128), (128, 16), (256, 256)] {
+            let d = PtxDescriptor::new(w, h, PtxFormat::Pvrtc1Rgba2Bpp).unwrap();
+            let mut state = 0x45aa7b88u32;
+            let mut bytes: Vec<u8> = (0..w * h / 4)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect();
+            for (i, word) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                word[4] = (word[4] & !1) | u8::from(i % 4 != 0);
+                word[0] = (word[0] & !1) | u8::from(i % 4 >= 2);
+                if i % 4 >= 2 {
+                    word[2] = (word[2] & !16) | (((i % 2) as u8) << 4);
+                }
+            }
+            let payload = PtxPayload::parse(&bytes, d).unwrap();
+            assert_eq!(
+                codec.upload_payload(&payload, None).unwrap().backend(),
+                DecodeBackend::Compute
+            );
+            check_preview(&codec, &payload, 0).await;
+        }
     });
 }

@@ -1,5 +1,6 @@
 use rsb_archive::{
-    Part1Extra, RSG_FOURCC, RSG_MAGIC, RsbError, RsgHeader, UnpackedFile, pack_rsg, unpack_rsg,
+    RSG_FOURCC, RSG_MAGIC, RsbError, RsgHeader, TextureEntryInfo, UnpackedFile, pack_rsg,
+    unpack_rsg,
 };
 use std::io::Cursor;
 
@@ -8,21 +9,18 @@ fn sample_files() -> Vec<UnpackedFile> {
         UnpackedFile {
             path: "DATA/CONFIG.RTON".into(),
             data: b"RTON sample configuration".to_vec(),
-            is_part1: false,
-            part1_info: None,
+            texture: None,
         },
         UnpackedFile {
             path: "DATA/LEVELS/INTRO.RTON".into(),
             data: (0_u8..=127).collect(),
-            is_part1: false,
-            part1_info: None,
+            texture: None,
         },
         UnpackedFile {
             path: "IMAGES/EXAMPLE.PTX".into(),
             data: vec![0x5a; 257],
-            is_part1: true,
-            part1_info: Some(Part1Extra {
-                id: 7,
+            texture: Some(TextureEntryInfo {
+                local_texture_index: 7,
                 width: 16,
                 height: 32,
             }),
@@ -52,18 +50,21 @@ fn round_trips_every_compression_flag() {
                 .unwrap_or_else(|| panic!("missing {} with flags={flags}", expected_file.path));
             assert_eq!(actual_file.data, expected_file.data, "flags={flags}");
             assert_eq!(
-                actual_file.is_part1, expected_file.is_part1,
+                actual_file.texture.is_some(),
+                expected_file.texture.is_some(),
                 "flags={flags}"
             );
             assert_eq!(
-                actual_file
-                    .part1_info
-                    .as_ref()
-                    .map(|info| (info.id, info.width, info.height)),
-                expected_file
-                    .part1_info
-                    .as_ref()
-                    .map(|info| (info.id, info.width, info.height)),
+                actual_file.texture.as_ref().map(|info| (
+                    info.local_texture_index,
+                    info.width,
+                    info.height
+                )),
+                expected_file.texture.as_ref().map(|info| (
+                    info.local_texture_index,
+                    info.width,
+                    info.height
+                )),
                 "flags={flags}"
             );
         }
@@ -80,11 +81,11 @@ fn reads_the_public_fixed_packet_header() {
     assert_eq!(header.magic, RSG_MAGIC);
     assert_eq!(header.version, 4);
     assert_eq!(header.flags, 3);
-    assert_eq!(header.file_offset, header.part0_offset);
-    assert!(header.file_list_length > 0);
-    assert_eq!(header.file_list_offset, 92);
-    assert!(header.part0_size > 0);
-    assert!(header.part1_size > 0);
+    assert_eq!(header.information_size, header.general_offset);
+    assert!(header.directory_size > 0);
+    assert_eq!(header.directory_offset, 92);
+    assert!(header.general_decoded_size > 0);
+    assert!(header.texture_decoded_size > 0);
 }
 
 #[test]
@@ -95,16 +96,30 @@ fn rejects_invalid_compression_flags() {
 }
 
 #[test]
-fn requires_texture_metadata_for_part_one_files() {
-    let file = UnpackedFile {
-        path: "IMAGES/BROKEN.PTX".into(),
-        data: vec![0; 4],
-        is_part1: true,
-        part1_info: None,
-    };
+fn directory_kind_is_determined_by_texture_metadata_not_the_extension() {
+    let mut files = sample_files();
+    files[0].path = "IMAGES/GENERAL.PTX".into();
+    files[2].path = "IMAGES/TEXTURE.DAT".into();
     let mut packed = Cursor::new(Vec::new());
-    let error = pack_rsg(&mut packed, &[file], 4, 0).unwrap_err();
-    assert!(matches!(error, RsbError::MissingPart1Info(path) if path == "IMAGES/BROKEN.PTX"));
+    pack_rsg(&mut packed, &files, 4, 0).unwrap();
+    packed.set_position(0);
+    let result = unpack_rsg(&mut packed).unwrap();
+    assert!(
+        result
+            .iter()
+            .find(|f| f.path.ends_with(".PTX"))
+            .unwrap()
+            .texture
+            .is_none()
+    );
+    assert_eq!(
+        result
+            .iter()
+            .find(|f| f.path.ends_with(".DAT"))
+            .unwrap()
+            .texture,
+        files[2].texture
+    );
 }
 
 #[test]
@@ -143,8 +158,7 @@ fn refuses_lossy_dictionary_names_and_round_trips_prefix_paths() {
         .map(|(i, p)| UnpackedFile {
             path: p.to_string(),
             data: vec![i as u8],
-            is_part1: false,
-            part1_info: None,
+            texture: None,
         })
         .collect();
     pack_rsg(&mut packed, &files, 3, 0).unwrap();
@@ -167,14 +181,14 @@ fn selected_reads_match_complete_packets_at_nonzero_offsets() {
             let bytes = &stream.get_ref()[17..];
             let size = bytes.len();
             let (header, directory) = RsgDirectory::from_packet(bytes).unwrap();
-            assert_eq!(header.part0_offset % 4096, 0);
-            assert_eq!(header.part1_offset % 4096, 0);
+            assert_eq!(header.general_offset % 4096, 0);
+            assert_eq!(header.texture_offset % 4096, 0);
             let full = unpack_rsg_bytes(bytes).unwrap();
             assert_eq!(full.len(), files.len());
             for file in &full {
                 let alternate = file.path.to_ascii_lowercase().replace('/', "\\");
                 let entry = directory.find(&alternate).unwrap();
-                let compressed = flags & if file.is_part1 { 1 } else { 2 } != 0;
+                let compressed = flags & if file.texture.is_some() { 1 } else { 2 } != 0;
                 assert_eq!(
                     entry.direct_range(&header, size).unwrap().is_none(),
                     compressed
@@ -203,9 +217,9 @@ fn directory_rejects_ambiguous_names_and_invalid_spans() {
     assert!(directory.find("absent").is_err());
     let table = &bytes[header.directory_range(bytes.len()).unwrap()];
     assert!(RsgDirectory::parse(&header, &table[..table.len() - 1]).is_err());
-    header.part0_size = 0;
+    header.general_decoded_size = 0;
     assert!(RsgDirectory::parse(&header, table).is_err());
-    header.file_list_offset = u32::MAX;
+    header.directory_offset = u32::MAX;
     assert!(header.directory_range(bytes.len()).is_err());
 }
 
@@ -220,7 +234,7 @@ fn legacy_short_sections_require_exact_inflation() {
     let restored = rsb_archive::unpack_rsg_bytes(&bytes).unwrap();
     assert_eq!(restored[0].data, files[0].data);
     let header = RsgHeader::read_from(&mut bytes.as_slice()).unwrap();
-    bytes[header.part0_offset as usize] = 0;
+    bytes[header.general_offset as usize] = 0;
     assert!(rsb_archive::unpack_rsg_bytes(&bytes).is_err());
 }
 
@@ -231,11 +245,11 @@ fn physical_order_survives_reopening_and_replacing_a_texture() {
     };
     let mut files = sample_files();
     files.swap(0, 1); // the ordinary file that sorts last was stored first
-    files[2].part1_info.as_mut().unwrap().id = 0;
+    files[2].texture.as_mut().unwrap().local_texture_index = 0;
     let mut new = files[2].clone();
     new.path = "000.PTX".into();
     new.data = vec![0x33; 5121];
-    new.part1_info.as_mut().unwrap().id = 1;
+    new.texture.as_mut().unwrap().local_texture_index = 1;
     files.insert(0, new);
     for (profile, flags) in [
         (RsgProfile::Standard, 0),
@@ -282,8 +296,15 @@ fn empty_zlib_general_has_one_aligned_frame_and_texture_stays_empty() {
             .unwrap()
             .with_profile(profile)
             .unwrap();
-        assert_eq!((h.part0_size, h.part0_zlib, h.part1_zlib), (0, expected, 0));
-        assert_eq!(h.part1_offset, h.part0_offset + expected);
+        assert_eq!(
+            (
+                h.general_decoded_size,
+                h.general_stored_size,
+                h.texture_stored_size
+            ),
+            (0, expected, 0)
+        );
+        assert_eq!(h.texture_offset, h.general_offset + expected);
         let range = h
             .section(RsgPart::General)
             .stored_range(bytes.len())

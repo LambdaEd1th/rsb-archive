@@ -2,12 +2,12 @@ use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 use std::collections::HashMap;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
 
-pub trait FileListPayload: Sized {
+pub trait DictionaryValue: Sized {
     fn read(reader: &mut impl Read) -> Result<Self>;
     fn write(&self, writer: &mut impl Write) -> Result<()>;
 }
 
-impl FileListPayload for i32 {
+impl DictionaryValue for i32 {
     fn read(reader: &mut impl Read) -> Result<Self> {
         reader.read_i32::<LE>()
     }
@@ -18,7 +18,7 @@ impl FileListPayload for i32 {
     }
 }
 
-pub fn read_file_list<P: FileListPayload, R: Read + Seek>(
+pub fn read_dictionary<P: DictionaryValue, R: Read + Seek>(
     reader: &mut R,
     start_offset: u64,
     length: u64,
@@ -64,7 +64,7 @@ pub fn read_file_list<P: FileListPayload, R: Read + Seek>(
     Ok(files)
 }
 
-pub fn write_file_list<P: FileListPayload, W: Write + Seek>(
+pub fn write_dictionary<P: DictionaryValue, W: Write + Seek>(
     writer: &mut W,
     start_offset: u64,
     items: &[(String, P)],
@@ -81,7 +81,7 @@ pub fn write_file_list<P: FileListPayload, W: Write + Seek>(
     )
 }
 
-pub(crate) fn write_entries<'a, P: FileListPayload + 'a>(
+pub(crate) fn write_entries<'a, P: DictionaryValue + 'a>(
     writer: &mut impl Write,
     items: impl Iterator<Item = (&'a str, &'a P)>,
 ) -> Result<()> {

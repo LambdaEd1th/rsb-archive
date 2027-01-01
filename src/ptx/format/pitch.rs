@@ -23,8 +23,9 @@ impl PtxFormat {
                 }
                 width.div_ceil(block_width).checked_mul(16)
             }
-            Self::Pvrtc4BppRgba => Some(width.div_ceil(2)),
-            Self::Pvrtc4BppRgbaA8 => width.checked_mul(4),
+            Self::Pvrtc1Rgba2Bpp => Some(width.div_ceil(4)),
+            Self::Pvrtc1Rgba4Bpp => Some(width.div_ceil(2)),
+            Self::Pvrtc1Rgb4BppA8 | Self::Bgra8A8 => width.checked_mul(4),
             _ => match self.bytes_per_pixel() {
                 Some(size) => width.checked_mul(size),
                 // No universal formula for tiled and ETC1 variants.
@@ -37,7 +38,14 @@ impl PtxFormat {
             return Ok(expected);
         }
         if pitch < 0
-            || (matches!(self, Self::Astc { .. } | Self::Pvrtc4BppRgba) && pitch != expected)
+            || (matches!(
+                self,
+                Self::Astc { .. }
+                    | Self::Pvrtc1Rgba4Bpp
+                    | Self::Pvrtc1Rgba2Bpp
+                    | Self::Pvrtc1Rgb4BppA8
+                    | Self::Bgra8A8
+            ) && pitch != expected)
         {
             return Err(PtxError::InvalidRsbPitch {
                 format: self,

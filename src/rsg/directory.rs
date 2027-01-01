@@ -1,6 +1,8 @@
 //! Directory-only access for native files, sliced Web Blobs and in-memory RSGs.
-use crate::schema::file_list::read_file_list;
-use crate::{Part1Extra, Result, RsbError, RsgHeader, RsgPart, RsgPayload, UnpackedFile, path_key};
+use crate::schema::dictionary::read_dictionary;
+use crate::{
+    Result, RsbError, RsgHeader, RsgPart, RsgPayload, TextureEntryInfo, UnpackedFile, path_key,
+};
 use std::{
     collections::HashMap,
     io::{Cursor, Read, Seek},
@@ -12,7 +14,7 @@ pub struct RsgEntry {
     pub path: String,
     pub offset: u32,
     pub size: u32,
-    pub texture: Option<Part1Extra>,
+    pub texture: Option<TextureEntryInfo>,
 }
 
 impl RsgEntry {
@@ -89,8 +91,7 @@ impl RsgEntry {
         UnpackedFile {
             path: self.path,
             data,
-            is_part1: self.texture.is_some(),
-            part1_info: self.texture,
+            texture: self.texture,
         }
     }
 }
@@ -112,7 +113,7 @@ impl RsgDirectory {
     }
 
     pub fn parse(header: &RsgHeader, table: &[u8]) -> Result<Self> {
-        if table.len() != header.file_list_length as usize {
+        if table.len() != header.directory_size as usize {
             return Err(RsbError::Other("RSG file-list length mismatch".into()));
         }
         Self::read(&mut Cursor::new(table), 0, header)
@@ -123,23 +124,22 @@ impl RsgDirectory {
         offset: u64,
         header: &RsgHeader,
     ) -> Result<Self> {
-        let items =
-            read_file_list::<RsgPayload, _>(reader, offset, header.file_list_length.into())?;
+        let items = read_dictionary::<RsgPayload, _>(reader, offset, header.directory_size.into())?;
         let mut entries = Vec::with_capacity(items.len());
         for (path, payload) in items {
             let entry = match payload {
-                RsgPayload::Part0(f) => RsgEntry {
+                RsgPayload::General(f) => RsgEntry {
                     path,
                     offset: f.offset,
                     size: f.size,
                     texture: None,
                 },
-                RsgPayload::Part1(f) => RsgEntry {
+                RsgPayload::Texture(f) => RsgEntry {
                     path,
                     offset: f.offset,
                     size: f.size,
-                    texture: Some(Part1Extra {
-                        id: f.id,
+                    texture: Some(TextureEntryInfo {
+                        local_texture_index: f.local_texture_index,
                         width: f.width,
                         height: f.height,
                     }),
@@ -181,5 +181,38 @@ impl RsgDirectory {
             Some(None) => Err(RsbError::Other(format!("ambiguous RSG entry {path}"))),
             None => Err(RsbError::Other(format!("missing RSG entry {path}"))),
         }
+    }
+}
+
+impl crate::RsgRecord {
+    /// Bound the directory by both the containing RSG and the source archive.
+    pub fn directory_offset(&self, header: &RsgHeader, source_len: u64) -> Result<u64> {
+        let packet = self.packet_range(source_len)?;
+        let directory = header.directory_range(self.rsg_length as usize)?;
+        Ok(packet.start + directory.start as u64)
+    }
+
+    /// Read only the directory. Neither of the packet's data sections is needed.
+    pub fn read_directory(
+        &self,
+        reader: &mut (impl Read + Seek),
+        header: &RsgHeader,
+        source_len: u64,
+    ) -> Result<RsgDirectory> {
+        RsgDirectory::read(reader, self.directory_offset(header, source_len)?, header)
+    }
+}
+
+impl RsgDirectory {
+    pub fn into_resources(
+        self,
+        packet_index: crate::PacketIndex,
+    ) -> impl Iterator<Item = crate::ResourceIndexEntry> {
+        self.into_entries()
+            .into_iter()
+            .map(move |entry| crate::ResourceIndexEntry {
+                path: entry.path,
+                packet_index,
+            })
     }
 }

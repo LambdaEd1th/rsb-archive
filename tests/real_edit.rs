@@ -35,7 +35,7 @@ fn edits_and_reopens_a_real_rsb_archive() -> Result<(), Box<dyn std::error::Erro
     let (packet_index, info, raw, header, mut files) = infos
         .iter()
         .enumerate()
-        .filter(|(_, info)| info.ptx_number == 0 && info.rsg_length <= 0x8000)
+        .filter(|(_, info)| info.texture_count == 0 && info.rsg_length <= 0x8000)
         .find_map(|(index, info)| {
             let raw = archive.extract_packet(info).ok()?;
             let header = RsgHeader::read_from(&mut Cursor::new(&raw)).ok()?;
@@ -98,8 +98,8 @@ fn edits_and_reopens_a_real_rsb_archive() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
-fn structurally_replaces_a_part0_packet_in_a_real_archive() -> Result<(), Box<dyn std::error::Error>>
-{
+fn structurally_replaces_a_general_packet_in_a_real_archive()
+-> Result<(), Box<dyn std::error::Error>> {
     let Some(path) = real_sample_path() else {
         eprintln!("skipping real RSB structural edit test; set {SAMPLE_ENV}");
         return Ok(());
@@ -110,7 +110,7 @@ fn structurally_replaces_a_part0_packet_in_a_real_archive() -> Result<(), Box<dy
     let (removed_index, removed_info, header, files) = infos
         .iter()
         .enumerate()
-        .filter(|(_, info)| info.ptx_number == 0 && info.rsg_length <= 0x8000)
+        .filter(|(_, info)| info.texture_count == 0 && info.rsg_length <= 0x8000)
         .find_map(|(index, info)| {
             let raw = archive.extract_packet(info).ok()?;
             let header = RsgHeader::read_from(&mut Cursor::new(&raw)).ok()?;
@@ -130,7 +130,9 @@ fn structurally_replaces_a_part0_packet_in_a_real_archive() -> Result<(), Box<dy
                 group: Some(RsgPacketGroup {
                     name: added_name.clone(),
                     is_composite: false,
-                    category: ["0".into(), String::new()],
+                    resolution_filter: 0,
+                    secondary_filter_raw: [0; 4],
+                    extra_word: 0,
                 }),
             }],
             removed_packets: vec![removed_index],
@@ -180,28 +182,28 @@ fn removes_a_texture_packet_and_reopens_the_real_texture_archive()
     let mut archive = Rsb::open(Cursor::new(&source))?;
     let infos = archive.read_rsg_info()?;
     let original_ptx_infos = archive.read_ptx_info()?;
-    let original_file_list = archive.read_file_list()?;
+    let original_file_list = archive.read_resource_index()?;
     let (removed_index, removed_info) = infos
         .iter()
         .enumerate()
-        .filter(|(_, info)| info.ptx_number > 0)
+        .filter(|(_, info)| info.texture_count > 0)
         .min_by_key(|(_, info)| info.rsg_length)
         .map(|(index, info)| (index, info.clone()))
         .ok_or("sample contains no texture packet")?;
 
-    let texture_start = usize::try_from(removed_info.ptx_before_number)?;
+    let texture_start = usize::try_from(removed_info.first_texture_index)?;
     let texture_end = texture_start
-        .checked_add(usize::try_from(removed_info.ptx_number)?)
+        .checked_add(usize::try_from(removed_info.texture_count)?)
         .ok_or("removed texture range overflow")?;
     let mut expected_ptx_infos = original_ptx_infos.clone();
     expected_ptx_infos.drain(texture_start..texture_end);
     for (index, info) in expected_ptx_infos.iter_mut().enumerate() {
-        info.ptx_index = i32::try_from(index)?;
+        info.global_texture_index = i32::try_from(index)?;
     }
     let removed_paths = original_file_list
         .iter()
-        .filter(|entry| entry.pool_index == removed_info.pool_index)
-        .map(|entry| entry.name_path.clone())
+        .filter(|entry| entry.packet_index.as_usize() == removed_index)
+        .map(|entry| entry.path.clone())
         .collect::<std::collections::HashSet<_>>();
 
     let rebuilt = rebuild_rsb(
@@ -221,29 +223,29 @@ fn removes_a_texture_packet_and_reopens_the_real_texture_archive()
             .any(|info| info.name == removed_info.name)
     );
     assert_eq!(
-        reopened.header.ptx_number,
-        archive.header.ptx_number - removed_info.ptx_number
+        reopened.header.texture_count,
+        archive.header.texture_count - removed_info.texture_count
     );
     assert_eq!(reopened.read_ptx_info()?, expected_ptx_infos);
 
     let mut texture_begin = 0_u32;
     for (packet_index, info) in rebuilt_infos.iter().enumerate() {
-        assert_eq!(info.pool_index, i32::try_from(packet_index)?);
-        assert_eq!(info.ptx_before_number, texture_begin);
+        assert_eq!(info.pool_index.as_usize(), packet_index);
+        assert_eq!(info.first_texture_index, texture_begin);
         texture_begin = texture_begin
-            .checked_add(info.ptx_number)
+            .checked_add(info.texture_count)
             .ok_or("rebuilt global PTX count overflow")?;
     }
-    assert_eq!(texture_begin, reopened.header.ptx_number);
+    assert_eq!(texture_begin, reopened.header.texture_count);
 
-    let rebuilt_file_list = reopened.read_file_list()?;
+    let rebuilt_file_list = reopened.read_resource_index()?;
     assert!(
         rebuilt_file_list
             .iter()
-            .all(|entry| !removed_paths.contains(&entry.name_path))
+            .all(|entry| !removed_paths.contains(&entry.path))
     );
     assert!(rebuilt_file_list.iter().all(|entry| {
-        usize::try_from(entry.pool_index)
+        usize::try_from(entry.packet_index.0)
             .ok()
             .is_some_and(|index| index < rebuilt_infos.len())
     }));
@@ -251,8 +253,8 @@ fn removes_a_texture_packet_and_reopens_the_real_texture_archive()
         reopened
             .read_composite_info()?
             .iter()
-            .flat_map(|group| group.packet_info.iter())
-            .all(|packet| usize::try_from(packet.packet_index)
+            .flat_map(|group| group.members.iter())
+            .all(|packet| usize::try_from(packet.packet_index.0)
                 .ok()
                 .is_some_and(|index| index < rebuilt_infos.len()))
     );
@@ -272,7 +274,7 @@ fn removes_a_texture_packet_and_reopens_the_real_texture_archive()
         "real texture RSG removal: {}; removed={} (#{removed_index}); textures={}; output={} bytes",
         path.display(),
         removed_info.name,
-        removed_info.ptx_number,
+        removed_info.texture_count,
         rebuilt.len()
     );
     Ok(())
@@ -291,12 +293,12 @@ fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn s
     let (packet_index, packet_info, packet_header, mut files, template_index) = infos
         .iter()
         .enumerate()
-        .filter(|(_, info)| info.ptx_number > 0)
+        .filter(|(_, info)| info.texture_count > 0)
         .filter_map(|(index, info)| {
             let raw = archive.extract_packet(info).ok()?;
             let header = RsgHeader::read_from(&mut Cursor::new(&raw)).ok()?;
             let files = unpack_rsg(&mut Cursor::new(raw)).ok()?;
-            let template_index = files.iter().position(|file| file.is_part1)?;
+            let template_index = files.iter().position(|file| file.texture.is_some())?;
             Some((index, info.clone(), header, files, template_index))
         })
         .min_by_key(|(_, info, _, _, _)| info.rsg_length)
@@ -304,14 +306,14 @@ fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn s
 
     let mut added = files[template_index].clone();
     let template = added
-        .part1_info
+        .texture
         .as_ref()
         .ok_or("template texture has no Part 1 metadata")?;
-    let template_global_index = usize::try_from(packet_info.ptx_before_number)?
-        .checked_add(usize::try_from(template.id)?)
+    let template_global_index = usize::try_from(packet_info.first_texture_index)?
+        .checked_add(usize::try_from(template.local_texture_index)?)
         .ok_or("template global PTX index overflow")?;
-    let insertion_index = usize::try_from(packet_info.ptx_before_number)?
-        .checked_add(usize::try_from(packet_info.ptx_number)?)
+    let insertion_index = usize::try_from(packet_info.first_texture_index)?
+        .checked_add(usize::try_from(packet_info.texture_count)?)
         .ok_or("new global PTX index overflow")?;
     let mut new_metadata = ptx_infos
         .get(template_global_index)
@@ -319,14 +321,14 @@ fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn s
         .ok_or("template global PTX metadata is missing")?;
     let original_path = added.path.clone();
     added.path = format!("{original_path}.TOOLKIT_ADDED.PTX");
-    added.part1_info.as_mut().unwrap().id = packet_info.ptx_number;
+    added.texture.as_mut().unwrap().local_texture_index = packet_info.texture_count;
     let added_path = added.path.clone();
     let added_data = added.data.clone();
     files.push(added);
-    new_metadata.ptx_index = i32::try_from(insertion_index)?;
+    new_metadata.global_texture_index = i32::try_from(insertion_index)?;
     ptx_infos.insert(insertion_index, new_metadata);
     for (index, info) in ptx_infos.iter_mut().enumerate() {
-        info.ptx_index = i32::try_from(index)?;
+        info.global_texture_index = i32::try_from(index)?;
     }
 
     let rebuilt = rebuild_rsb(
@@ -350,20 +352,23 @@ fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn s
     )?;
 
     let mut reopened = Rsb::open(Cursor::new(&rebuilt))?;
-    assert_eq!(reopened.header.ptx_number, archive.header.ptx_number + 1);
+    assert_eq!(
+        reopened.header.texture_count,
+        archive.header.texture_count + 1
+    );
     let rebuilt_infos = reopened.read_rsg_info()?;
     assert_eq!(
-        rebuilt_infos[packet_index].ptx_number,
-        packet_info.ptx_number + 1
+        rebuilt_infos[packet_index].texture_count,
+        packet_info.texture_count + 1
     );
     let mut expected_begin = 0_u32;
     for info in &rebuilt_infos {
-        assert_eq!(info.ptx_before_number, expected_begin);
+        assert_eq!(info.first_texture_index, expected_begin);
         expected_begin = expected_begin
-            .checked_add(info.ptx_number)
+            .checked_add(info.texture_count)
             .ok_or("rebuilt global PTX count overflow")?;
     }
-    assert_eq!(expected_begin, reopened.header.ptx_number);
+    assert_eq!(expected_begin, reopened.header.texture_count);
 
     let rebuilt_packet = reopened.extract_packet(&rebuilt_infos[packet_index])?;
     let rebuilt_files = unpack_rsg(&mut Cursor::new(rebuilt_packet))?;
@@ -373,7 +378,7 @@ fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn s
         .ok_or("added texture disappeared after reopening")?;
     assert_eq!(added.data, added_data);
     let added_part1 = added
-        .part1_info
+        .texture
         .as_ref()
         .ok_or("added texture lost its Part 1 metadata")?;
     let rebuilt_ptx_infos = reopened.read_ptx_info()?;
@@ -383,8 +388,8 @@ fn adds_a_texture_and_reopens_the_real_texture_archive() -> Result<(), Box<dyn s
         added_part1.width,
         added_part1.height,
         info.format,
-        info.alpha_size,
-        info.alpha_format,
+        info.extra_word_10,
+        info.extra_word_14,
         Some(info.pitch),
         false,
     )?;

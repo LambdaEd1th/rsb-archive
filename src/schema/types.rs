@@ -1,6 +1,17 @@
-use crate::rsg::types::Part1Extra;
+pub use super::descriptor::PacketDescriptor;
+pub use super::indices::{CompositeIndex, NameIndex, PacketIndex, PoolIndex};
+use crate::rsg::types::TextureEntryInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// How the sizes of a rewritten packet affect the allocation of its pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolSizing {
+    /// A dedicated slot follows the packet's exact allocation.
+    Exact,
+    /// Never shrink a shared slot or a patch target's reserved capacity.
+    GrowOnly,
+}
 
 /// Semantic RSB FourCC (`rsb1`).
 ///
@@ -22,25 +33,25 @@ pub struct RsbHeader {
     /// Byte offset to the resource path (file list) section.
     /// Twinning: `resource_path_section_offset`.
     pub resource_path_section_offset: u32,
-    pub rsg_list_length: u32,
-    pub rsg_list_begin_offset: u32,
-    pub rsg_number: u32,
-    pub rsg_info_begin_offset: u32,
-    pub rsg_info_each_length: u32, // 204
-    pub composite_number: u32,
-    pub composite_info_begin_offset: u32,
-    pub composite_info_each_length: u32, // 1156
-    pub composite_list_length: u32,
-    pub composite_list_begin_offset: u32,
-    pub autopool_number: u32,
-    pub autopool_info_begin_offset: u32,
-    pub autopool_info_each_length: u32, // 152
-    pub ptx_number: u32,
-    pub ptx_info_begin_offset: u32,
-    pub ptx_info_each_length: u32,
-    pub part1_begin_offset: u32,
-    pub part2_begin_offset: u32,
-    pub part3_begin_offset: u32,
+    pub packet_name_index_size: u32,
+    pub packet_name_index_offset: u32,
+    pub packet_count: u32,
+    pub packet_table_offset: u32,
+    pub packet_record_stride: u32, // 204
+    pub composite_count: u32,
+    pub composite_table_offset: u32,
+    pub composite_record_stride: u32, // 1156
+    pub composite_name_index_size: u32,
+    pub composite_name_index_offset: u32,
+    pub pool_count: u32,
+    pub pool_table_offset: u32,
+    pub pool_record_stride: u32, // 152
+    pub texture_count: u32,
+    pub texture_table_offset: u32,
+    pub texture_record_stride: u32,
+    pub manifest_groups_offset: u32,
+    pub manifest_resources_offset: u32,
+    pub manifest_strings_offset: u32,
     /// v4+: size of the information section excluding manifest data.
     /// Equal to `information_section_size` when manifests are empty.
     /// PvZ2 uses this when loading individual resources (arg3=0) to save memory.
@@ -65,56 +76,75 @@ impl RsbHeader {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileListInfo {
-    pub name_path: String,
-    pub pool_index: i32,
+pub struct ResourceIndexEntry {
+    pub path: String,
+    pub packet_index: PacketIndex,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RsgInfo {
+pub struct RsgRecord {
     pub name: String,
     pub rsg_offset: u32,
     pub rsg_length: u32,
-    pub pool_index: i32,
-    pub ptx_number: u32,
-    pub ptx_before_number: u32,
+    pub pool_index: PoolIndex,
+    pub texture_count: u32,
+    pub first_texture_index: u32,
     /// Mirrored packet fields, normally 36 bytes in a 204-byte record.
-    pub packet_head_info: Option<Vec<u8>>,
+    pub packet_descriptor: Option<PacketDescriptor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositeInfo {
     pub name: String,
     pub is_composite: bool,
-    pub packet_number: u32,
-    pub packet_info: Vec<CompositePacketInfo>,
+    pub members: Vec<CompositeMember>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompositePacketInfo {
-    pub packet_index: i32,
-    pub category: [String; 2],
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeMember {
+    pub packet_index: PacketIndex,
+    /// A zero filter is a wildcard. The secondary code is compared as a raw word.
+    pub resolution_filter: u32,
+    pub secondary_filter_raw: [u8; 4],
+    pub extra_word: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl CompositeMember {
+    pub fn matches(&self, resolution: u32, secondary: [u8; 4]) -> bool {
+        (self.resolution_filter == 0 || self.resolution_filter == resolution)
+            && (self.secondary_filter_raw == [0; 4] || self.secondary_filter_raw == secondary)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoPoolInfo {
     pub name: String,
-    /// Pool allocation through the end of Part 0, including its starting offset.
-    pub part0_size: u32,
-    pub part1_size: u32,
+    /// Includes the starting offset of the general section.
+    pub general_slot_bytes: u32,
+    pub texture_slot_bytes: u32,
+    pub slot_count: u32,
+    pub extra_words: [u32; 3],
+}
+
+/// Fixed fields in the iOS layout precede any row extensions. Other layouts
+/// can explicitly place the texture range and member count at the row end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableLayout {
+    FixedOffsets,
+    EndRelative,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct RsbPtxInfo {
-    pub ptx_index: i32,
+    pub global_texture_index: i32,
     pub width: i32,
     pub height: i32,
     pub pitch: i32,
     pub format: i32,
-    /// PvZ2 China `additional_byte_count` compatibility field.
-    pub alpha_size: Option<i32>,
-    /// PvZ2 China texture `scale` compatibility field.
-    pub alpha_format: Option<i32>,
+    /// Raw word at +0x10. Its meaning depends on the platform and texture layout.
+    pub extra_word_10: Option<i32>,
+    /// Raw word at +0x14, present in 24-byte records.
+    pub extra_word_14: Option<i32>,
 }
 
 // Structs for description.json serialization
@@ -200,7 +230,7 @@ pub struct ManifestPacketInfo {
 pub struct ManifestRes {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub part1_info: Option<Part1Extra>,
+    pub texture: Option<TextureEntryInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ptx_info: Option<RsbPtxInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,16 +241,16 @@ pub struct ManifestRes {
 pub struct ManifestPtxProperty {
     pub format: i32,
     pub pitch: i32,
-    /// PvZ2 China `additional_byte_count` compatibility field.
+    /// Raw word at +0x10. Its meaning depends on the platform and texture layout.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub alpha_size: Option<i32>,
-    /// PvZ2 China texture `scale` compatibility field.
+    pub extra_word_10: Option<i32>,
+    /// Raw word at +0x14, present in 24-byte records.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub alpha_format: Option<i32>,
+    pub extra_word_14: Option<i32>,
 }
 
 impl CompositeInfo {
-    pub(crate) fn storage_name(&self) -> String {
+    pub fn storage_name(&self) -> String {
         if self.is_composite {
             self.name.clone()
         } else {

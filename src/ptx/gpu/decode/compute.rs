@@ -53,10 +53,16 @@ impl PtxGpuCodec {
             | PtxFormat::Etc1A8
             | PtxFormat::Etc1CompressedAlpha
             | PtxFormat::Etc1Palette
-            | PtxFormat::Pvrtc4BppRgba
-            | PtxFormat::Pvrtc4BppRgbaA8 => {
+            | PtxFormat::Pvrtc1Rgba2Bpp
+            | PtxFormat::Pvrtc1Rgba4Bpp
+            | PtxFormat::Pvrtc1Rgb4BppA8 => {
+                let block_width = if d.format == PtxFormat::Pvrtc1Rgba2Bpp {
+                    8
+                } else {
+                    4
+                };
                 let alpha_mode = match d.format {
-                    PtxFormat::Etc1A8 | PtxFormat::Pvrtc4BppRgbaA8 => 1,
+                    PtxFormat::Etc1A8 | PtxFormat::Pvrtc1Rgb4BppA8 => 1,
                     PtxFormat::Etc1CompressedAlpha => 2,
                     PtxFormat::Etc1Palette => 3,
                     _ => 0,
@@ -71,8 +77,8 @@ impl PtxGpuCodec {
                         } else {
                             0
                         },
-                        reserved: 0,
-                        blocks_x: width.div_ceil(4),
+                        block_width,
+                        blocks_x: width.div_ceil(block_width),
                         blocks_y: height.div_ceil(4),
                         output_stride_words: stride,
                         alpha_mode,

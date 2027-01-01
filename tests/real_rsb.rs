@@ -1,4 +1,4 @@
-use rsb_archive::{RSG_MAGIC, Rsb, RsgInfo, decompress_zlib_exact, unpack_rsg};
+use rsb_archive::{RSG_MAGIC, Rsb, RsgRecord, decompress_zlib_exact, unpack_rsg};
 use std::env;
 use std::fs::File;
 use std::io::Cursor;
@@ -28,9 +28,9 @@ fn is_compressed_packet(packet: &[u8]) -> bool {
         return false;
     }
 
-    let part0_size = u32_at(packet, 32).unwrap_or(0);
-    let part1_size = u32_at(packet, 48).unwrap_or(0);
-    flags & 0b10 != 0 && part0_size > 0 || flags & 0b01 != 0 && part1_size > 0
+    let general_decoded_size = u32_at(packet, 32).unwrap_or(0);
+    let texture_decoded_size = u32_at(packet, 48).unwrap_or(0);
+    flags & 0b10 != 0 && general_decoded_size > 0 || flags & 0b01 != 0 && texture_decoded_size > 0
 }
 
 fn decompress_section(
@@ -55,8 +55,8 @@ fn decompress_section(
 
 fn smallest_compressed_packet(
     rsb: &mut Rsb<File>,
-    mut infos: Vec<RsgInfo>,
-) -> Result<(RsgInfo, Vec<u8>), Box<dyn std::error::Error>> {
+    mut infos: Vec<RsgRecord>,
+) -> Result<(RsgRecord, Vec<u8>), Box<dyn std::error::Error>> {
     infos.sort_by_key(|info| info.rsg_length);
 
     for info in infos {
@@ -88,22 +88,32 @@ fn decompresses_zlib_sections_from_a_real_rsb() -> Result<(), Box<dyn std::error
 
     let version = u32_at(&packet, 4).ok_or("missing RSG version")?;
     let flags = u32_at(&packet, 16).ok_or("missing RSG compression flags")?;
-    let part0_offset = u32_at(&packet, 24).ok_or("missing RSG part 0 offset")?;
-    let part0_stored = u32_at(&packet, 28).ok_or("missing RSG part 0 stored size")?;
-    let part0_size = u32_at(&packet, 32).ok_or("missing RSG part 0 output size")?;
-    let part1_offset = u32_at(&packet, 40).ok_or("missing RSG part 1 offset")?;
-    let part1_stored = u32_at(&packet, 44).ok_or("missing RSG part 1 stored size")?;
-    let part1_size = u32_at(&packet, 48).ok_or("missing RSG part 1 output size")?;
+    let general_offset = u32_at(&packet, 24).ok_or("missing RSG part 0 offset")?;
+    let general_stored_size = u32_at(&packet, 28).ok_or("missing RSG part 0 stored size")?;
+    let general_decoded_size = u32_at(&packet, 32).ok_or("missing RSG part 0 output size")?;
+    let texture_offset = u32_at(&packet, 40).ok_or("missing RSG part 1 offset")?;
+    let texture_stored_size = u32_at(&packet, 44).ok_or("missing RSG part 1 stored size")?;
+    let texture_decoded_size = u32_at(&packet, 48).ok_or("missing RSG part 1 output size")?;
 
     let mut decoded_sections = 0;
-    if flags & 0b10 != 0 && part0_size > 0 {
-        let output = decompress_section(&packet, part0_offset, part0_stored, part0_size)?;
-        assert_eq!(output.len(), usize::try_from(part0_size)?);
+    if flags & 0b10 != 0 && general_decoded_size > 0 {
+        let output = decompress_section(
+            &packet,
+            general_offset,
+            general_stored_size,
+            general_decoded_size,
+        )?;
+        assert_eq!(output.len(), usize::try_from(general_decoded_size)?);
         decoded_sections += 1;
     }
-    if flags & 0b01 != 0 && part1_size > 0 {
-        let output = decompress_section(&packet, part1_offset, part1_stored, part1_size)?;
-        assert_eq!(output.len(), usize::try_from(part1_size)?);
+    if flags & 0b01 != 0 && texture_decoded_size > 0 {
+        let output = decompress_section(
+            &packet,
+            texture_offset,
+            texture_stored_size,
+            texture_decoded_size,
+        )?;
+        assert_eq!(output.len(), usize::try_from(texture_decoded_size)?);
         decoded_sections += 1;
     }
     assert!(decoded_sections > 0);
@@ -113,7 +123,7 @@ fn decompresses_zlib_sections_from_a_real_rsb() -> Result<(), Box<dyn std::error
 
     eprintln!(
         "real RSB: {}; packets={packet_count}; selected={} ({} bytes, v{version}, flags={flags}); \
-         part0={part0_stored}->{part0_size}; part1={part1_stored}->{part1_size}; files={}",
+         part0={general_stored_size}->{general_decoded_size}; part1={texture_stored_size}->{texture_decoded_size}; files={}",
         path.display(),
         info.name,
         packet.len(),
@@ -145,8 +155,8 @@ fn reads_china_texture_and_general_packets_using_one_profile()
         }
         let files = unpack_rsg_bytes_with_profile(&packet, profile)?;
         assert_eq!(
-            files.iter().filter(|file| file.is_part1).count(),
-            info.ptx_number as usize
+            files.iter().filter(|file| file.texture.is_some()).count(),
+            info.texture_count as usize
         );
     }
     assert!(zstd > 0);

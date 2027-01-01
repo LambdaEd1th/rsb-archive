@@ -56,35 +56,61 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let mask_x = params.blocks_x - 1u;
     let mask_y = params.blocks_y - 1u;
-    var modulation_data = 0u;
+    let index = morton_rect(gid.x, params.first_block_y + gid.y);
+    let two = params.block_width == 8u;
+    let checker = two && (packets[2u * index + 1u] & 1u) != 0u;
+    var modulation_data = packets[2u * index];
     for (var py = 0u; py < 4u; py += 1u) {
         let y0 = (params.first_block_y + gid.y + select(0xffffffffu, 0u, py >= 2u)) & mask_y;
         let y1 = (y0 + 1u) & mask_y;
-        for (var px = 0u; px < 4u; px += 1u) {
-            let x0 = (gid.x + select(0xffffffffu, 0u, px >= 2u)) & mask_x;
+        for (var px = 0u; px < params.block_width; px += 1u) {
+            if (checker && ((px ^ py) & 1u) != 0u) { continue; }
+            let x0 = (gid.x + select(0xffffffffu, 0u, px >= params.block_width / 2u)) & mask_x;
             let x1 = (x0 + 1u) & mask_x;
             let factor = bilinear_factors(px, py);
             let p0 = endpoints(x0, y0);
             let p1 = endpoints(x1, y0);
             let p2 = endpoints(x0, y1);
             let p3 = endpoints(x1, y1);
-            let ca = color_a(p0) * factor.x + color_a(p1) * factor.y
-                + color_a(p2) * factor.z + color_a(p3) * factor.w;
-            let cb = color_b(p0) * factor.x + color_b(p1) * factor.y
-                + color_b(p2) * factor.z + color_b(p3) * factor.w;
-            var source = unpack(input_pixels[(gid.y * 4u + py) * params.width + gid.x * 4u + px]) * 16;
-            if ((params.flags & 1u) == 0u) { source.a = 255 * 16; }
+            var ca: vec4<i32>;
+            var cb: vec4<i32>;
+            var source = unpack(input_pixels[(gid.y * 4u + py) * params.width + gid.x * params.block_width + px]);
+            if ((params.flags & 1u) == 0u) { source.a = 255; }
+            if (two) {
+                let words = vec4<u32>(p0, p1, p2, p3);
+                ca = interpolate(words, factor, true);
+                cb = interpolate(words >> vec4<u32>(16u), factor, false);
+            } else {
+                ca = color_a(p0) * factor.x + color_a(p1) * factor.y
+                    + color_a(p2) * factor.z + color_a(p3) * factor.w;
+                cb = color_b(p0) * factor.x + color_b(p1) * factor.y
+                    + color_b(p2) * factor.z + color_b(p3) * factor.w;
+                source *= 16;
+            }
             let direction = cb - ca;
             let relative = source - ca;
             let projection = dot4(relative, direction) * 16;
             let length_squared = dot4(direction, direction);
+            var shift = (py * 4u + px) * 2u;
+            if (two) {
+                let pos = py * 8u + px;
+                let high = u32(projection > 8 * length_squared);
+                if (!checker) {
+                    modulation_data |= high << pos;
+                    continue;
+                }
+                shift = pos & 30u;
+                if (shift == 0u || (shift == 20u && (modulation_data & 1u) != 0u)) {
+                    modulation_data |= high << (shift + 1u);
+                    continue;
+                }
+            }
             var modulation = 0u;
             if (projection > 3 * length_squared) { modulation += 1u; }
             if (projection > 8 * length_squared) { modulation += 1u; }
             if (projection > 13 * length_squared) { modulation += 1u; }
-            modulation_data |= modulation << ((py * 4u + px) * 2u);
+            modulation_data |= modulation << shift;
         }
     }
-    let index = morton_rect(gid.x, params.first_block_y + gid.y);
     packets[2u * index] = modulation_data;
 }

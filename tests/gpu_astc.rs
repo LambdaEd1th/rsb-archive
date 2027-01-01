@@ -80,7 +80,7 @@ fn astc_search_never_increases_decoded_block_error() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(initial.backend, EncodeBackend::ComputeFast);
+            assert_eq!(initial.backend, EncodeBackend::Compute);
             let mut previous = errors(&src, &initial.data, bw, bh);
             for quality in [
                 AstcQuality::FASTEST,
@@ -96,7 +96,7 @@ fn astc_search_never_increases_decoded_block_error() {
                     .encode_surface(Rgba8Surface::from_image(&src), options)
                     .await
                     .unwrap();
-                assert_eq!(result.backend, EncodeBackend::ComputeFast);
+                assert_eq!(result.backend, EncodeBackend::Compute);
                 let scores = errors(&src, &result.data, bw, bh);
                 for (i, (&new, &old)) in scores.iter().zip(&previous).enumerate() {
                     assert!(

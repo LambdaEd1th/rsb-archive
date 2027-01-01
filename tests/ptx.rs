@@ -8,11 +8,11 @@ use rsb_archive::{
 fn resolves_ambiguous_rsb_formats_once() {
     assert_eq!(
         resolve_rsb_format(PtxFormatCode(30), None, None).unwrap(),
-        PtxFormat::Pvrtc4BppRgba
+        PtxFormat::Pvrtc1Rgba4Bpp
     );
     assert_eq!(
         resolve_rsb_format(PtxFormatCode(30), None, Some(1)).unwrap(),
-        PtxFormat::Pvrtc4BppRgba
+        PtxFormat::Pvrtc1Rgba4Bpp
     );
     assert_eq!(
         resolve_rsb_format(PtxFormatCode(30), Some(49), Some(100)).unwrap(),
@@ -33,8 +33,8 @@ fn resolves_ambiguous_rsb_formats_once() {
 fn resolves_ambiguous_rsb_formats_from_payload_layout() {
     let metadata = |code, additional_byte_count| PtxRsbMetadata {
         format_code: PtxFormatCode(code),
-        alpha_size: additional_byte_count,
-        alpha_format: Some(100),
+        extra_word_10: additional_byte_count,
+        extra_word_14: Some(100),
         row_pitch: None,
         channel_order: ChannelOrder::Rgba,
     };
@@ -58,7 +58,7 @@ fn resolves_ambiguous_rsb_formats_from_payload_layout() {
     assert_eq!(etc1_palette.format, PtxFormat::Etc1Palette);
 
     let pvrtc = PtxDescriptor::from_rsb_payload(8, 8, metadata(30, None), &[0; 32]).unwrap();
-    assert_eq!(pvrtc.format, PtxFormat::Pvrtc4BppRgba);
+    assert_eq!(pvrtc.format, PtxFormat::Pvrtc1Rgba4Bpp);
 }
 
 #[test]
@@ -166,8 +166,8 @@ fn manifest_decoder_delegates_to_resolved_descriptor() {
 
     let metadata = PtxRsbMetadata {
         format_code: PtxFormatCode(147),
-        alpha_size: None,
-        alpha_format: Some(100),
+        extra_word_10: None,
+        extra_word_14: Some(100),
         row_pitch: None,
         channel_order: ChannelOrder::Rgba,
     };
@@ -222,6 +222,7 @@ fn resolves_rsb_pitch_after_resolving_platform_aliases() {
     assert_eq!(palette.rsb_pitch(64, 17).unwrap(), 17);
     assert!(PtxFormat::from(161).rsb_pitch(64, 192).is_err());
     assert!(PtxFormat::from(30).rsb_pitch(64, 256).is_err());
+    assert!(PtxFormat::from(148).rsb_pitch(64, 32).is_err());
     assert!(PtxFormat::Rgba8888.rsb_pitch(64, 255).is_err());
     assert_eq!(PtxFormat::Rgba8888.rsb_pitch(64, 272).unwrap(), 272);
     assert!(PtxFormat::Rgba8888.rsb_pitch(u32::MAX, 0).is_err());
@@ -277,4 +278,34 @@ fn packed_edits_keep_every_byte_outside_the_patch_including_padding() {
         }
         assert!(PtxEncoder::replace_packed_region(&payload, x + 1, y, surface).is_err());
     }
+}
+
+#[test]
+fn ios_bgra8_a8_uses_separate_alpha_and_preserves_ignored_bytes_on_sprite_edits() {
+    use rsb_archive::{
+        ChannelOrder, PtxDecoder, PtxDescriptor, PtxEncodeOptions, PtxEncoder, PtxFormat,
+        PtxPayload, Rgba8Surface,
+    };
+    let format = PtxFormat::from(149);
+    assert_eq!(format, PtxFormat::Bgra8A8);
+    assert_eq!(format.rsb_pitch(256, 0).unwrap(), 1024);
+    let mut d = PtxDescriptor::new(2, 1, format).unwrap();
+    let bytes = [3, 2, 1, 0, 6, 5, 4, 91, 32, 128];
+    for order in [ChannelOrder::Rgba, ChannelOrder::Bgra] {
+        d.channel_order = order;
+        let payload = PtxPayload::parse(&bytes, d).unwrap();
+        assert_eq!(payload.color(), &bytes[..8]);
+        assert_eq!(payload.alpha().unwrap(), [32, 128]);
+        let image = PtxDecoder::decode_payload(&payload).unwrap();
+        assert_eq!(image.as_raw(), &[1, 2, 3, 32, 4, 5, 6, 128]);
+        let encoded = PtxEncoder::encode_image(&image, PtxEncodeOptions::new(format)).unwrap();
+        assert_eq!(encoded, [3, 2, 1, 255, 6, 5, 4, 255, 32, 128]);
+        let patch = Rgba8Surface::new(&[44, 33, 22, 11], 1, 1, 4).unwrap();
+        assert_eq!(
+            PtxEncoder::replace_packed_region(&payload, 1, 0, patch).unwrap(),
+            [3, 2, 1, 0, 22, 33, 44, 91, 32, 11]
+        );
+    }
+    assert!(PtxPayload::parse(&bytes[..9], d).is_err());
+    assert_eq!(PtxFormat::from(150), PtxFormat::Unknown(150));
 }

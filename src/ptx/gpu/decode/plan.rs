@@ -81,7 +81,7 @@ impl PtxGpuCodec {
                 return Ok(Source::Native(TextureFormat::Etc2Rgb8Unorm));
             }
             format if format.is_etc1() => (Kernel::Etc, groups(w, h)),
-            PtxFormat::Pvrtc4BppRgba | PtxFormat::Pvrtc4BppRgbaA8 => (Kernel::Pvrtc, groups(w, h)),
+            f if f.is_pvrtc1() => (Kernel::Pvrtc, groups(w, h)),
             PtxFormat::Rgba8888 | PtxFormat::Argb8888
                 if native && d.row_pitch.is_none_or(|v| v.is_multiple_of(4)) =>
             {

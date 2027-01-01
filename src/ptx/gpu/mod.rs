@@ -24,8 +24,7 @@ pub use error::{PtxGpuError, Result};
 pub use preview::{PreviewOptions, PtxPreviewRenderer};
 pub use texture::PtxGpuTexture;
 pub use types::{
-    DecodeBackend, EncodeBackend, GpuEncodeOptions, GpuEncodedPtx, PtxGpuFormat,
-    PtxTextureDescriptor,
+    DecodeBackend, EncodeBackend, GpuEncodeOptions, GpuEncodedPtx, PtxTextureDescriptor,
 };
 
 /// Optional compressed-texture features worth enabling when requesting a

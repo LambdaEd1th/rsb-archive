@@ -6,9 +6,9 @@ mod reference;
 use image::{Rgba, RgbaImage};
 use rsb_archive::{
     AstcQuality, DecodeBackend, EncodeBackend, GpuEncodeOptions, PtxDecoder, PtxDescriptor,
-    PtxEncodeOptions, PtxEncoder, PtxFormat, PtxGpuCodec, PtxGpuFormat, PtxTextureDescriptor,
-    Rgba8Surface, decode_astc_rgba8, decode_pvrtc_4bpp_rgba8, encode_astc_rgba8,
-    encode_pvrtc_4bpp_rgba8, supported_optional_features,
+    PtxEncodeOptions, PtxEncoder, PtxFormat, PtxGpuCodec, PtxTextureDescriptor, Rgba8Surface,
+    decode_astc_rgba8, decode_pvrtc_4bpp_rgba8, encode_astc_rgba8, encode_pvrtc_4bpp_rgba8,
+    supported_optional_features,
 };
 
 #[test]
@@ -49,7 +49,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &reference::packets(),
                 width: 8,
                 height: 8,
-                format: PtxFormat::Pvrtc4BppRgba,
+                format: PtxFormat::Pvrtc1Rgba4Bpp,
                 label: Some("PowerVR reference pixels"),
             })
             .await
@@ -64,7 +64,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 rgba,
                 8,
                 8,
-                GpuEncodeOptions::new(PtxGpuFormat::Astc {
+                GpuEncodeOptions::new(PtxFormat::Astc {
                     block_width: 4,
                     block_height: 4,
                 }),
@@ -76,19 +76,14 @@ fn compute_codecs_create_valid_payloads_and_textures() {
         assert_astc_preview_edges(&codec).await;
 
         let etc1 = codec
-            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxGpuFormat::Etc1))
+            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxFormat::Etc1))
             .await
             .unwrap();
         assert_eq!(etc1.data.len(), 32);
         assert!(PtxDecoder::decode_rgba8(&etc1.data, 8, 8, 147, None, None, None, false).is_ok());
 
         let pvrtc = codec
-            .encode_fast_rgba8(
-                rgba,
-                8,
-                8,
-                GpuEncodeOptions::new(PtxGpuFormat::Pvrtc4BppRgba),
-            )
+            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxFormat::Pvrtc1Rgba4Bpp))
             .await
             .unwrap();
         assert_eq!(pvrtc.data.len(), 32);
@@ -99,14 +94,14 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 rgba,
                 8,
                 8,
-                GpuEncodeOptions::new(PtxGpuFormat::Pvrtc4BppRgbaA8),
+                GpuEncodeOptions::new(PtxFormat::Pvrtc1Rgb4BppA8),
             )
             .await
             .unwrap();
         assert_eq!(pvrtc_a8.data.len(), 96);
 
         let etc1_a8 = codec
-            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxGpuFormat::Etc1A8))
+            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxFormat::Etc1A8))
             .await
             .unwrap();
         assert_eq!(etc1_a8.data.len(), 96);
@@ -116,14 +111,14 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 rgba,
                 8,
                 8,
-                GpuEncodeOptions::new(PtxGpuFormat::Etc1CompressedAlpha),
+                GpuEncodeOptions::new(PtxFormat::Etc1CompressedAlpha),
             )
             .await
             .unwrap();
         assert_eq!(etc1_compressed_alpha.data.len(), 64);
 
         let etc1_palette = codec
-            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxGpuFormat::Etc1Palette))
+            .encode_fast_rgba8(rgba, 8, 8, GpuEncodeOptions::new(PtxFormat::Etc1Palette))
             .await
             .unwrap();
         assert_eq!(etc1_palette.data.len(), 81);
@@ -134,7 +129,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &etc1.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Etc1,
+                format: PtxFormat::Etc1,
                 label: Some("ETC1 GPU readback"),
             })
             .await
@@ -149,7 +144,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &pvrtc.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Pvrtc4BppRgba,
+                format: PtxFormat::Pvrtc1Rgba4Bpp,
                 label: Some("PVRTC GPU readback"),
             })
             .await
@@ -164,7 +159,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &pvrtc_a8.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Pvrtc4BppRgbaA8,
+                format: PtxFormat::Pvrtc1Rgb4BppA8,
                 label: Some("PVRTC+A8 GPU readback"),
             })
             .await
@@ -180,7 +175,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &etc1_a8.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Etc1A8,
+                format: PtxFormat::Etc1A8,
                 label: Some("ETC1+A8 GPU readback"),
             })
             .await
@@ -196,7 +191,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &etc1_compressed_alpha.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Etc1CompressedAlpha,
+                format: PtxFormat::Etc1CompressedAlpha,
                 label: Some("ETC1 compressed alpha GPU readback"),
             })
             .await
@@ -220,7 +215,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &etc1_palette.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Etc1Palette,
+                format: PtxFormat::Etc1Palette,
                 label: Some("ETC1 palette GPU readback"),
             })
             .await
@@ -317,7 +312,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &etc1.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Etc1,
+                format: PtxFormat::Etc1,
                 label: Some("ETC1 GPU test texture"),
             })
             .unwrap();
@@ -326,7 +321,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &pvrtc.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Pvrtc4BppRgba,
+                format: PtxFormat::Pvrtc1Rgba4Bpp,
                 label: Some("PVRTC GPU test texture"),
             })
             .unwrap();
@@ -335,7 +330,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                 data: &astc.data,
                 width: 8,
                 height: 8,
-                format: PtxGpuFormat::Astc {
+                format: PtxFormat::Astc {
                     block_width: 4,
                     block_height: 4,
                 },
@@ -361,7 +356,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
         );
         assert_eq!(
             pvrtc_a8.data,
-            PtxEncoder::encode_image(&image, PtxEncodeOptions::new(PtxFormat::Pvrtc4BppRgbaA8),)
+            PtxEncoder::encode_image(&image, PtxEncodeOptions::new(PtxFormat::Pvrtc1Rgb4BppA8),)
                 .unwrap(),
             "GPU and CPU PVRTC+A8 payloads diverged"
         );
@@ -407,12 +402,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                     .into_raw()
             );
             let encoded = fallback_codec
-                .encode_fast_rgba8(
-                    image.as_raw(),
-                    8,
-                    8,
-                    GpuEncodeOptions::new(PtxGpuFormat::Etc1),
-                )
+                .encode_fast_rgba8(image.as_raw(), 8, 8, GpuEncodeOptions::new(PtxFormat::Etc1))
                 .await
                 .unwrap();
             assert_eq!(encoded.backend, EncodeBackend::CpuFallback);
@@ -421,7 +411,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                     image.as_raw(),
                     8,
                     8,
-                    GpuEncodeOptions::new(PtxGpuFormat::Etc1CompressedAlpha),
+                    GpuEncodeOptions::new(PtxFormat::Etc1CompressedAlpha),
                 )
                 .await
                 .unwrap();
@@ -432,7 +422,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                     data: &pvrtc.data,
                     width: 8,
                     height: 8,
-                    format: PtxGpuFormat::Pvrtc4BppRgba,
+                    format: PtxFormat::Pvrtc1Rgba4Bpp,
                     label: Some("PVRTC WebGL fallback texture"),
                 })
                 .unwrap();
@@ -442,7 +432,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                     data: &etc1_palette.data,
                     width: 8,
                     height: 8,
-                    format: PtxGpuFormat::Etc1Palette,
+                    format: PtxFormat::Etc1Palette,
                     label: Some("ETC1 palette WebGL fallback texture"),
                 })
                 .unwrap();
@@ -471,7 +461,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                         data: &astc.data,
                         width: 8,
                         height: 8,
-                        format: PtxGpuFormat::Astc {
+                        format: PtxFormat::Astc {
                             block_width: 4,
                             block_height: 4,
                         },
@@ -484,7 +474,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                         data: &astc.data,
                         width: 8,
                         height: 8,
-                        format: PtxGpuFormat::Astc {
+                        format: PtxFormat::Astc {
                             block_width: 4,
                             block_height: 4,
                         },
@@ -530,7 +520,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                         data: &etc1.data,
                         width: 8,
                         height: 8,
-                        format: PtxGpuFormat::Etc1,
+                        format: PtxFormat::Etc1,
                         label: Some("hardware ETC1 test texture"),
                     })
                     .unwrap();
@@ -540,7 +530,7 @@ fn compute_codecs_create_valid_payloads_and_textures() {
                         data: &etc1.data,
                         width: 8,
                         height: 8,
-                        format: PtxGpuFormat::Etc1,
+                        format: PtxFormat::Etc1,
                         label: Some("hardware ETC1 readback"),
                     })
                     .await

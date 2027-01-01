@@ -61,8 +61,8 @@ impl PtxGpuCodec {
             let encoded = self
                 .encode_surface(batch, PtxEncodeOptions::new(PtxFormat::Etc1))
                 .await?;
-            if encoded.backend == EncodeBackend::ComputeFast {
-                backend = EncodeBackend::ComputeFast;
+            if encoded.backend == EncodeBackend::Compute {
+                backend = EncodeBackend::Compute;
             }
             for (&offset, bytes) in offsets.iter().zip(encoded.data.as_chunks::<8>().0) {
                 data[offset..offset + 8].copy_from_slice(bytes);

@@ -8,14 +8,15 @@ pub mod format;
 pub mod gpu;
 pub mod image;
 pub mod payload;
-pub mod types;
+mod validation;
 
 pub use codec::astc::{
     ASTC_BLOCK_SIZES, AstcQuality, astc_data_size, decode_astc_rgba8, encode_astc_rgba8,
     is_valid_astc_block_size,
 };
 pub use codec::pvrtc::{
-    decode_pvrtc_4bpp_a8_rgba8, decode_pvrtc_4bpp_rgba8, encode_pvrtc_4bpp_rgba8,
+    decode_pvrtc_2bpp_rgba8, decode_pvrtc_4bpp_a8_rgba8, decode_pvrtc_4bpp_rgba8,
+    encode_pvrtc_2bpp_rgba8, encode_pvrtc_4bpp_rgba8,
 };
 pub use color::{RgbI32, Rgba8, RgbaI32};
 pub use decoder::PtxDecoder;

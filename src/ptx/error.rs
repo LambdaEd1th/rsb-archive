@@ -10,6 +10,13 @@ pub enum PtxError {
     UnknownFormatCode(i32),
     #[error("unsupported PTX format {0:?}")]
     UnsupportedFormat(PtxFormat),
+    #[error("RSG texture {local_width}x{local_height} does not match RSB {width}x{height}")]
+    InconsistentDimensions {
+        local_width: u32,
+        local_height: u32,
+        width: i32,
+        height: i32,
+    },
     #[error("texture dimensions must be non-zero")]
     EmptyTexture,
     #[error("texture dimensions overflow addressable memory")]
@@ -46,6 +53,10 @@ pub enum PtxError {
     InvalidAstcFootprint { width: u32, height: u32 },
     #[error("PVRTC1 4bpp requires power-of-two dimensions of at least 4x4, found {width}x{height}")]
     InvalidPvrtcDimensions { width: u32, height: u32 },
+    #[error(
+        "PVRTC1 2 bpp requires power-of-two dimensions of at least 16x8, found {width}x{height}"
+    )]
+    InvalidPvrtc2BppDimensions { width: u32, height: u32 },
     #[error("invalid RGBA surface length: expected at least {expected} bytes, found {actual}")]
     InvalidRgbaSize { expected: usize, actual: usize },
     #[error("PTX codec failed: {0}")]

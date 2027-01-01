@@ -2,7 +2,7 @@ struct Params {
     width: u32,
     height: u32,
     alpha_offset: u32,
-    reserved: u32,
+    block_width: u32,
     blocks_x: u32,
     blocks_y: u32,
     output_stride_words: u32,

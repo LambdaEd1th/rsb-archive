@@ -7,7 +7,7 @@ pub(super) struct DecodeParams {
     pub width: u32,
     pub height: u32,
     pub alpha_offset: u32,
-    pub reserved: u32,
+    pub block_width: u32,
     pub blocks_x: u32,
     pub blocks_y: u32,
     pub output_stride_words: u32,
@@ -70,6 +70,18 @@ pub(super) struct PackedParams {
 
 impl PackedParams {
     pub fn new(d: PtxDescriptor, stride: u32) -> PtxResult<Self> {
+        if d.format == crate::ptx::PtxFormat::Bgra8A8 {
+            return Ok(Self {
+                width: d.width,
+                height: d.height,
+                pitch: d.width * 4,
+                bytes_per_pixel: 4,
+                format: 149,
+                bgra: 1,
+                tiled: 0,
+                stride,
+            });
+        }
         let format = PackedPixelFormat::from_ptx(d.format)?;
         let bytes_per_pixel = format.byte_len() as u32;
         Ok(Self {

@@ -1,9 +1,10 @@
 //! Read fixed-width index tables in bounded blocks. Extra bytes in extended
-//! records are opaque. Counts and texture indices live at the end of a row.
+//! records are opaque. PvZ2 reads fixed offsets even when a stride is larger.
 use super::reader::Rsb;
-use crate::schema::records::{COMPOSITE_STRIDE, NAME_BYTES, POOL_STRIDE, RSG_STRIDE};
+use crate::schema::records::{COMPOSITE_STRIDE, POOL_STRIDE, RSG_STRIDE};
 use crate::{
-    AutoPoolInfo, CompositeInfo, CompositePacketInfo, Result, RsbError, RsbPtxInfo, RsgInfo,
+    AutoPoolInfo, CompositeInfo, CompositeMember, PacketDescriptor, PacketIndex, PoolIndex, Result,
+    RsbError, RsbPtxInfo, RsgRecord, TableLayout,
 };
 use byteorder::{LE, ReadBytesExt};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -49,80 +50,88 @@ fn rows<const WIDTH: usize, T>(
     Ok(result)
 }
 
-fn name(row: &[u8]) -> String {
-    let bytes = &row[..NAME_BYTES];
-    let end = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
+use super::record_name as name;
 
 impl<R: Read + Seek> Rsb<R> {
-    pub fn read_rsg_info(&mut self) -> Result<Vec<RsgInfo>> {
+    pub fn read_rsg_info(&mut self) -> Result<Vec<RsgRecord>> {
+        self.read_rsg_info_with_layout(TableLayout::FixedOffsets)
+    }
+
+    pub fn read_rsg_info_with_layout(&mut self, layout: TableLayout) -> Result<Vec<RsgRecord>> {
         let h = &self.header;
         rows::<RSG_STRIDE, _>(
             &mut self.reader,
-            h.rsg_info_begin_offset,
-            h.rsg_number,
-            h.rsg_info_each_length,
+            h.packet_table_offset,
+            h.packet_count,
+            h.packet_record_stride,
             180,
-            8,
+            if layout == TableLayout::EndRelative {
+                8
+            } else {
+                0
+            },
             |row| {
                 let mut fields = &row[128..];
                 let mut textures = &row[row.len() - 8..];
                 let end = if row.len() >= 184 { 176 } else { 172 };
-                Ok(RsgInfo {
+                Ok(RsgRecord {
                     name: name(row),
                     rsg_offset: fields.read_u32::<LE>()?,
                     rsg_length: fields.read_u32::<LE>()?,
-                    pool_index: fields.read_i32::<LE>()?,
-                    packet_head_info: Some(row[140..end].to_vec()),
-                    ptx_number: textures.read_u32::<LE>()?,
-                    ptx_before_number: textures.read_u32::<LE>()?,
+                    pool_index: PoolIndex(fields.read_u32::<LE>()?),
+                    packet_descriptor: Some(PacketDescriptor::parse(&row[140..end])),
+                    texture_count: textures.read_u32::<LE>()?,
+                    first_texture_index: textures.read_u32::<LE>()?,
                 })
             },
         )
     }
 
     pub fn read_composite_info(&mut self) -> Result<Vec<CompositeInfo>> {
+        self.read_composite_info_with_layout(TableLayout::FixedOffsets)
+    }
+
+    pub fn read_composite_info_with_layout(
+        &mut self,
+        layout: TableLayout,
+    ) -> Result<Vec<CompositeInfo>> {
         let h = &self.header;
         rows::<COMPOSITE_STRIDE, _>(
             &mut self.reader,
-            h.composite_info_begin_offset,
-            h.composite_number,
-            h.composite_info_each_length,
+            h.composite_table_offset,
+            h.composite_count,
+            h.composite_record_stride,
             132,
-            4,
+            if layout == TableLayout::EndRelative {
+                4
+            } else {
+                0
+            },
             |row| {
                 let stored = name(row);
                 let simple = stored.strip_suffix("_CompositeShell");
                 let end = row.len() - 4;
-                let packet_number = (&row[end..]).read_u32::<LE>()?;
+                let member_count = (&row[end..]).read_u32::<LE>()?;
                 let (slots, _) = row[128..end].as_chunks::<16>();
-                if packet_number as usize > slots.len() {
+                if member_count as usize > slots.len() {
                     return Err(RsbError::Other(
                         "composite has more packets than slots".into(),
                     ));
                 }
-                let mut packet_info = Vec::with_capacity(packet_number as usize);
-                for slot in &slots[..packet_number as usize] {
+                let mut members = Vec::with_capacity(member_count as usize);
+                for slot in &slots[..member_count as usize] {
                     let mut slot = slot.as_slice();
-                    let packet_index = slot.read_i32::<LE>()?;
-                    let id = slot.read_i32::<LE>()?.to_string();
-                    let locale = String::from_utf8_lossy(&slot[..4])
-                        .trim_matches('\0')
-                        .to_string();
-                    packet_info.push(CompositePacketInfo {
-                        packet_index,
-                        category: [id, locale],
+                    members.push(CompositeMember {
+                        packet_index: PacketIndex(slot.read_u32::<LE>()?),
+                        resolution_filter: slot.read_u32::<LE>()?,
+                        secondary_filter_raw: slot.read_u32::<LE>()?.to_le_bytes(),
+                        extra_word: slot.read_u32::<LE>()?,
                     });
                 }
                 Ok(CompositeInfo {
                     name: simple.unwrap_or(&stored).to_string(),
                     is_composite: simple.is_none(),
-                    packet_number,
-                    packet_info,
+                    members,
                 })
             },
         )
@@ -132,17 +141,30 @@ impl<R: Read + Seek> Rsb<R> {
         let h = &self.header;
         rows::<POOL_STRIDE, _>(
             &mut self.reader,
-            h.autopool_info_begin_offset,
-            h.autopool_number,
-            h.autopool_info_each_length,
+            h.pool_table_offset,
+            h.pool_count,
+            h.pool_record_stride,
             136,
             0,
             |row| {
                 let mut fields = &row[128..];
+                let general_slot_bytes = fields.read_u32::<LE>()?;
+                let texture_slot_bytes = fields.read_u32::<LE>()?;
+                let slot_count = if fields.len() >= 4 {
+                    fields.read_u32::<LE>()?
+                } else {
+                    1
+                };
+                let mut extra_words = [0; 3];
+                for word in extra_words.iter_mut().take(fields.len() / 4) {
+                    *word = fields.read_u32::<LE>()?;
+                }
                 Ok(AutoPoolInfo {
                     name: name(row),
-                    part0_size: fields.read_u32::<LE>()?,
-                    part1_size: fields.read_u32::<LE>()?,
+                    general_slot_bytes,
+                    texture_slot_bytes,
+                    slot_count,
+                    extra_words,
                 })
             },
         )
@@ -150,8 +172,8 @@ impl<R: Read + Seek> Rsb<R> {
 
     pub fn read_ptx_info(&mut self) -> Result<Vec<RsbPtxInfo>> {
         let h = &self.header;
-        let stride = h.ptx_info_each_length;
-        if h.ptx_number != 0 && !matches!(stride, 16 | 20 | 24) {
+        let stride = h.texture_record_stride;
+        if h.texture_count != 0 && !matches!(stride, 16 | 20 | 24) {
             return Err(RsbError::Other(format!(
                 "unsupported PTX record length {stride}"
             )));
@@ -159,24 +181,24 @@ impl<R: Read + Seek> Rsb<R> {
         let mut index = 0;
         rows::<24, _>(
             &mut self.reader,
-            h.ptx_info_begin_offset,
-            h.ptx_number,
+            h.texture_table_offset,
+            h.texture_count,
             stride,
             16,
             0,
             |mut fields| {
-                let ptx_index = index;
+                let global_texture_index = index;
                 index += 1;
                 Ok(RsbPtxInfo {
-                    ptx_index,
+                    global_texture_index,
                     width: fields.read_i32::<LE>()?,
                     height: fields.read_i32::<LE>()?,
                     pitch: fields.read_i32::<LE>()?,
                     format: fields.read_i32::<LE>()?,
-                    alpha_size: (stride >= 20)
+                    extra_word_10: (stride >= 20)
                         .then(|| fields.read_i32::<LE>())
                         .transpose()?,
-                    alpha_format: (stride == 24)
+                    extra_word_14: (stride == 24)
                         .then(|| fields.read_i32::<LE>())
                         .transpose()?,
                 })

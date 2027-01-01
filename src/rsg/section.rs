@@ -32,8 +32,16 @@ pub struct RsgSection {
 impl RsgHeader {
     pub fn section(&self, part: RsgPart) -> RsgSection {
         let (offset, stored_size, size) = match part {
-            RsgPart::General => (self.part0_offset, self.part0_zlib, self.part0_size),
-            RsgPart::Texture => (self.part1_offset, self.part1_zlib, self.part1_size),
+            RsgPart::General => (
+                self.general_offset,
+                self.general_stored_size,
+                self.general_decoded_size,
+            ),
+            RsgPart::Texture => (
+                self.texture_offset,
+                self.texture_stored_size,
+                self.texture_decoded_size,
+            ),
         };
         RsgSection {
             offset,
@@ -45,7 +53,7 @@ impl RsgHeader {
 
     /// Packet-relative range to fetch for a directory-only read.
     pub fn directory_range(&self, packet_size: usize) -> Result<Range<usize>> {
-        checked_range(self.file_list_offset, self.file_list_length, packet_size)
+        checked_range(self.directory_offset, self.directory_size, packet_size)
     }
 }
 

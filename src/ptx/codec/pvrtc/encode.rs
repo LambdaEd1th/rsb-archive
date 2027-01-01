@@ -1,15 +1,15 @@
 use super::layout::{BILINEAR_FACTORS, get_morton_number_rect};
-use super::packet::PvrTcPacket;
+use super::word::PvrtcWord;
 use crate::error::{Result, RsbError};
 use crate::ptx::Rgba8Surface;
 use crate::ptx::color::{Rgba8, RgbaI32};
 
-/// Encodes a square power-of-two RGBA image into PVRTC1 4bpp packets.
+/// Encodes a square power-of-two RGBA image into PVRTC1 4bpp words.
 ///
-/// Packets are returned in PVRTC Morton order. Invalid dimensions return an
-/// empty vector; callers that need a typed error should use
+/// Words are returned in PVRTC Morton order. Invalid dimensions return an
+/// empty vector. For a typed error use
 /// [`encode_pvrtc_4bpp_rgba8`].
-pub fn encode_rgba_4bpp(colors: &[Rgba8], width: i32) -> Vec<PvrTcPacket> {
+pub fn encode_rgba_4bpp(colors: &[Rgba8], width: i32) -> Vec<PvrtcWord> {
     let Some(pixel_count) = width
         .checked_mul(width)
         .and_then(|value| usize::try_from(value).ok())
@@ -19,16 +19,16 @@ pub fn encode_rgba_4bpp(colors: &[Rgba8], width: i32) -> Vec<PvrTcPacket> {
     if colors.len() != pixel_count {
         return Vec::new();
     }
-    encode_4bpp_packets(width, width, true, |x, y| colors[(y * width + x) as usize])
+    encode_4bpp_words(width, width, true, |x, y| colors[(y * width + x) as usize])
         .unwrap_or_default()
 }
 
-fn encode_4bpp_packets(
+fn encode_4bpp_words(
     width: i32,
     height: i32,
     include_alpha: bool,
     color_at: impl Fn(i32, i32) -> Rgba8,
-) -> Option<Vec<PvrTcPacket>> {
+) -> Option<Vec<PvrtcWord>> {
     if width < 4
         || height < 4
         || !(width as u32).is_power_of_two()
@@ -39,12 +39,12 @@ fn encode_4bpp_packets(
 
     let blocks_x = width / 4;
     let blocks_y = height / 4;
-    let packet_count = (blocks_x * blocks_y) as usize;
+    let word_count = (blocks_x * blocks_y) as usize;
     let block_mask_x = blocks_x - 1;
     let block_mask_y = blocks_y - 1;
-    let mut packets = vec![PvrTcPacket::new(0); packet_count];
+    let mut words = vec![PvrtcWord::new(0); word_count];
 
-    // Pass one chooses conservative endpoint colors for every 4x4 packet.
+    // Pass one chooses conservative endpoint colors for every 4x4 word.
     for block_y in 0..blocks_y {
         for block_x in 0..blocks_x {
             let first = color_at(block_x * 4, block_y * 4);
@@ -69,15 +69,15 @@ fn encode_4bpp_packets(
                 }
             }
 
-            let packet = &mut packets[get_morton_number_rect(block_x, block_y, blocks_x, blocks_y)];
-            packet.set_use_punchthrough_alpha(false);
-            packet.set_color_a_rgba(minimum, include_alpha);
-            packet.set_color_b_rgba(maximum, include_alpha);
+            let word = &mut words[get_morton_number_rect(block_x, block_y, blocks_x, blocks_y)];
+            word.set_mode_bit(false);
+            word.set_color_a_rgba(minimum, include_alpha);
+            word.set_color_b_rgba(maximum, include_alpha);
         }
     }
 
     // Pass two selects a modulation value against the bilinearly interpolated
-    // endpoints from this packet and its wrapped neighbors.
+    // endpoints from this word and its wrapped neighbors.
     for block_y in 0..blocks_y {
         for block_x in 0..blocks_x {
             let mut modulation_data = 0u32;
@@ -94,10 +94,10 @@ fn encode_4bpp_packets(
                     let factors = BILINEAR_FACTORS[factor_index];
                     factor_index += 1;
 
-                    let p0 = packets[get_morton_number_rect(x0, y0, blocks_x, blocks_y)];
-                    let p1 = packets[get_morton_number_rect(x1, y0, blocks_x, blocks_y)];
-                    let p2 = packets[get_morton_number_rect(x0, y1, blocks_x, blocks_y)];
-                    let p3 = packets[get_morton_number_rect(x1, y1, blocks_x, blocks_y)];
+                    let p0 = words[get_morton_number_rect(x0, y0, blocks_x, blocks_y)];
+                    let p1 = words[get_morton_number_rect(x1, y0, blocks_x, blocks_y)];
+                    let p2 = words[get_morton_number_rect(x0, y1, blocks_x, blocks_y)];
+                    let p3 = words[get_morton_number_rect(x1, y1, blocks_x, blocks_y)];
                     let color_a = p0.get_color_a_rgba() * factors[0] as i32
                         + p1.get_color_a_rgba() * factors[1] as i32
                         + p2.get_color_a_rgba() * factors[2] as i32
@@ -120,8 +120,8 @@ fn encode_4bpp_packets(
                     );
                     let direction = color_b - color_a;
                     let relative = source - color_a;
-                    let projection = (relative % direction) * 16;
-                    let length_squared = direction % direction;
+                    let projection = relative.dot(direction) * 16;
+                    let length_squared = direction.dot(direction);
                     let mut modulation = 0;
                     if projection > 3 * length_squared {
                         modulation += 1;
@@ -135,12 +135,12 @@ fn encode_4bpp_packets(
                     modulation_data = modulation_data.wrapping_add(modulation).rotate_right(2);
                 }
             }
-            packets[get_morton_number_rect(block_x, block_y, blocks_x, blocks_y)]
+            words[get_morton_number_rect(block_x, block_y, blocks_x, blocks_y)]
                 .set_modulation_data(modulation_data);
         }
     }
 
-    Some(packets)
+    Some(words)
 }
 
 /// Encodes canonical RGBA8 pixels as a raw PVRTC1 4bpp payload.
@@ -159,14 +159,14 @@ pub fn encode_pvrtc_4bpp_rgba8(surface: Rgba8Surface<'_>, include_alpha: bool) -
         )));
     }
 
-    let packets = encode_4bpp_packets(width as i32, height as i32, include_alpha, |x, y| {
+    let words = encode_4bpp_words(width as i32, height as i32, include_alpha, |x, y| {
         let [r, g, b, a] = surface.pixel(x as u32, y as u32);
         Rgba8::new(r, g, b, a)
     })
     .ok_or_else(|| RsbError::Other("Invalid PVRTC1 4bpp input".into()))?;
-    let mut output = Vec::with_capacity(packets.len() * 8);
-    for packet in packets {
-        output.extend_from_slice(&packet.pvr_tc_word.to_le_bytes());
+    let mut output = Vec::with_capacity(words.len() * 8);
+    for word in words {
+        output.extend_from_slice(&word.bits.to_le_bytes());
     }
     Ok(output)
 }

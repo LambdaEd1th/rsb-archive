@@ -1,9 +1,13 @@
 //! Payload-independent save planning and convenience rebuilding.
+mod copies;
+pub use copies::TextureCopies;
 mod index;
 mod keys;
 pub use keys::RsbResourceKeys;
 mod layout;
 mod metadata;
+mod names;
+pub use names::{PacketNames, RsbNameTables};
 mod plan;
 mod validate;
 
@@ -17,7 +21,7 @@ use std::io::Cursor;
 /// Complete replacement for one RSG packet inside an existing RSB archive.
 ///
 /// `original_paths` identifies the resource-index entries owned by the old
-/// packet. `files` becomes the new packet file list. Part-1 texture IDs must be
+/// packet. `files` becomes the new packet file list. Local texture IDs must be
 /// contiguous from zero. When the texture count changes,
 /// [`RsbArchiveEdit::ptx_infos`] must contain the complete rebuilt global
 /// texture table.
@@ -34,18 +38,29 @@ pub struct RsgPacketEdit {
 /// Group placement for an RSG packet added to an existing archive.
 ///
 /// A non-composite group normally contains one packet and is serialized with
-/// the `_CompositeShell` suffix used by RSB archives. `category` contains the
-/// resolution and locale values stored by the composite table.
+/// the `_CompositeShell` suffix used by RSB archives. Zero filters match all contexts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RsgPacketGroup {
     pub name: String,
     pub is_composite: bool,
-    pub category: [String; 2],
+    pub resolution_filter: u32,
+    pub secondary_filter_raw: [u8; 4],
+    pub extra_word: u32,
+}
+
+impl RsgPacketGroup {
+    pub fn storage_name(&self) -> String {
+        if self.is_composite {
+            self.name.clone()
+        } else {
+            format!("{}_CompositeShell", self.name)
+        }
+    }
 }
 
 /// A new RSG packet appended while rebuilding an existing RSB archive.
 ///
-/// Part-1 textures are supported when [`RsbArchiveEdit::ptx_infos`] includes
+/// Textures are supported when [`RsbArchiveEdit::ptx_infos`] includes
 /// their metadata after all original packet ranges.
 #[derive(Clone, Debug)]
 pub struct RsgPacketAddition {
@@ -65,38 +80,64 @@ pub struct RsbArchiveEdit {
     /// Original packet indices removed from the archive.
     ///
     /// Their resource paths, composite placements, autopools, and global
-    /// Part-1 texture metadata are removed and the remaining indices are
+    /// texture metadata are removed and the remaining indices are
     /// rebuilt automatically.
     pub removed_packets: Vec<usize>,
     /// Replaces the global PTX metadata table.
     ///
     /// The table may grow or shrink when an edited packet adds or removes
-    /// Part-1 textures. Every packet's global texture range is then rebuilt
-    /// from its ordered Part-1 files.
+    /// textures. Every packet's global texture range is then rebuilt
+    /// from its ordered texture entries.
     pub ptx_infos: Option<Vec<RsbPtxInfo>>,
 }
 
+/// A directory entry sufficient to validate changed textures during a streaming save.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackedFile {
+    /// Exact spelling written to the inner dictionary.
+    pub disk_path: String,
+    pub texture: Option<PackedTexture>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackedTexture {
+    pub entry: crate::TextureEntryInfo,
+    pub byte_len: usize,
+    /// Source ID only for a verified byte-for-byte copy. See [TextureCopies].
+    pub original_local_index: Option<u32>,
+    /// First byte after a possible ETC1 plane, when available without inflating a section.
+    pub palette_count: Option<u8>,
+}
+
 /// Description of an already encoded RSG. The caller retains the bytes at
-/// `slot` and can send this small value to a worker for layout planning.
+/// `payload_slot` and can send this small value to a worker for layout planning.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackedRsgInfo {
-    pub slot: usize,
+    pub payload_slot: usize,
     pub length: usize,
     pub header: RsgHeader,
-    pub files: Vec<(String, Option<u32>)>,
+    pub files: Vec<PackedFile>,
 }
 
 impl PackedRsgInfo {
     /// Obtain the directory and header without inflating either section.
-    pub fn from_packet(slot: usize, bytes: &[u8]) -> Result<Self> {
+    pub fn from_packet(payload_slot: usize, bytes: &[u8]) -> Result<Self> {
         let (header, directory) = crate::RsgDirectory::from_packet(bytes)?;
         let files = directory
             .into_entries()
             .into_iter()
-            .map(|entry| (entry.path, entry.texture.map(|p| p.id)))
+            .map(|entry| PackedFile {
+                disk_path: entry.path,
+                texture: entry.texture.map(|texture| PackedTexture {
+                    entry: texture,
+                    byte_len: entry.size as usize,
+                    original_local_index: None,
+                    palette_count: None,
+                }),
+            })
             .collect();
         Ok(Self {
-            slot,
+            payload_slot,
             length: bytes.len(),
             header,
             files,
@@ -109,13 +150,17 @@ impl PackedRsgInfo {
         version: u32,
         flags: u32,
         profile: RsgProfile,
-        keys: Option<&RsbResourceKeys<'_>>,
+        keys: &RsbResourceKeys<'_>,
     ) -> Result<Self> {
         let mut writer = Cursor::new(Vec::new());
-        pack_indexed(&mut writer, files, version, flags, profile, keys)?;
+        pack_indexed(&mut writer, files, version, flags, profile, Some(keys))?;
         let packet = writer.into_inner();
-        let mut info = Self::from_packet(buffers.len(), &packet)?;
-        info.header.profile = profile;
+        let info = Self {
+            payload_slot: buffers.len(),
+            header: RsgHeader::read_from(&mut &packet[..])?.with_profile(profile)?,
+            length: packet.len(),
+            files: files.iter().map(|file| keys.packed_file(file)).collect(),
+        };
         buffers.push(packet);
         Ok(info)
     }
@@ -141,6 +186,9 @@ pub struct RsgPlanAddition {
 /// Layout inputs for [`RsbSavePlan::build`]. No packet bodies are serialized.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RsbPlanEdit {
+    /// Complete original directory contents when a nonempty RSB had no path
+    /// dictionary. Never synthesize an index from just the changed packets.
+    pub directory_index: Option<Vec<crate::ResourceIndexEntry>>,
     pub packets: Vec<RsgPlanEdit>,
     pub added_packets: Vec<RsgPlanAddition>,
     pub removed_packets: Vec<usize>,
@@ -148,21 +196,11 @@ pub struct RsbPlanEdit {
 }
 
 impl RsbArchiveEdit {
-    /// Encode changed packets once and keep them separate from their layout.
-    pub fn prepare(&self) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
-        self.prepare_with_profile(RsgProfile::Standard)
-    }
-
-    /// Prepare replacements and additions with the same storage rules.
-    pub fn prepare_with_profile(&self, profile: RsgProfile) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
-        self.prepare_indexed(profile, None)
-    }
-
     /// Encode replacements with the enclosing RSB's path convention.
     pub fn prepare_indexed(
         &self,
         profile: RsgProfile,
-        keys: Option<&RsbResourceKeys<'_>>,
+        keys: &RsbResourceKeys<'_>,
     ) -> Result<(RsbPlanEdit, Vec<Vec<u8>>)> {
         let mut buffers = Vec::new();
         let mut edit = RsbPlanEdit {
@@ -221,7 +259,7 @@ pub fn rebuild_rsb_with_profile(
 
 fn rebuild(source: &[u8], edit: &RsbArchiveEdit, profile: Option<RsgProfile>) -> Result<Vec<u8>> {
     let mut archive = Rsb::open(Cursor::new(source))?;
-    archive.header.metadata_length(source.len() as u64)?;
+    archive.header.validated_metadata_len(source.len() as u64)?;
     let infos = archive.read_rsg_info()?;
     let end = infos
         .iter()
@@ -237,16 +275,27 @@ fn rebuild(source: &[u8], edit: &RsbArchiveEdit, profile: Option<RsgProfile>) ->
         Some(profile) => profile,
         None => archive.rsg_profile(&infos)?,
     };
-    let paths = if edit.packets.is_empty() && edit.added_packets.is_empty() {
-        Vec::new()
+    let needs_paths = !edit.packets.is_empty()
+        || !edit.added_packets.is_empty()
+        || !edit.removed_packets.is_empty();
+    let recover =
+        needs_paths && archive.header.resource_path_section_size == 0 && !infos.is_empty();
+    let paths = if recover {
+        archive.read_directory_index(&infos, source.len() as u64)?
+    } else if needs_paths {
+        archive.read_resource_index()?
     } else {
-        archive.read_file_list()?
+        Vec::new()
     };
-    let (edit, buffers) = edit.prepare_indexed(profile, Some(&RsbResourceKeys::new(&paths)))?;
+    let (mut plan_edit, buffers) = edit.prepare_indexed(profile, &RsbResourceKeys::new(&paths))?;
+    edit.annotate_opaque_copies(source, &infos, profile, &mut plan_edit)?;
+    if recover {
+        plan_edit.directory_index = Some(paths);
+    }
     let plan = RsbSavePlan::from_index(
         source[..end as usize].to_vec(),
         source.len() as u64,
-        &edit,
+        &plan_edit,
         &archive.header,
         &infos,
     )?;

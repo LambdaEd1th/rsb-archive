@@ -1,8 +1,8 @@
 use crate::error::{Result, RsbError};
-use crate::schema::file_list::read_file_list;
+use crate::schema::dictionary::read_dictionary;
 use crate::schema::types::{
-    DescriptionGroup, DescriptionResources, DescriptionSubGroup, FileListInfo, PropertiesPtxInfo,
-    RSB_MAGIC, ResourcesDescription, RsbHeader, RsgInfo,
+    DescriptionGroup, DescriptionResources, DescriptionSubGroup, PropertiesPtxInfo, RSB_MAGIC,
+    ResourceIndexEntry, ResourcesDescription, RsbHeader, RsgRecord,
 };
 use crate::utils::read_string_at;
 use byteorder::{LE, ReadBytesExt};
@@ -38,25 +38,25 @@ impl<R: Read + Seek> Rsb<R> {
         header.resource_path_section_size = reader.read_u32::<LE>()?;
         header.resource_path_section_offset = reader.read_u32::<LE>()?;
         reader.read_u64::<LE>()?; // Skip 8: Twinning ConstantBlock unknown_5+6
-        header.rsg_list_length = reader.read_u32::<LE>()?;
-        header.rsg_list_begin_offset = reader.read_u32::<LE>()?;
-        header.rsg_number = reader.read_u32::<LE>()?;
-        header.rsg_info_begin_offset = reader.read_u32::<LE>()?;
-        header.rsg_info_each_length = reader.read_u32::<LE>()?;
-        header.composite_number = reader.read_u32::<LE>()?;
-        header.composite_info_begin_offset = reader.read_u32::<LE>()?;
-        header.composite_info_each_length = reader.read_u32::<LE>()?;
-        header.composite_list_length = reader.read_u32::<LE>()?;
-        header.composite_list_begin_offset = reader.read_u32::<LE>()?;
-        header.autopool_number = reader.read_u32::<LE>()?;
-        header.autopool_info_begin_offset = reader.read_u32::<LE>()?;
-        header.autopool_info_each_length = reader.read_u32::<LE>()?;
-        header.ptx_number = reader.read_u32::<LE>()?;
-        header.ptx_info_begin_offset = reader.read_u32::<LE>()?;
-        header.ptx_info_each_length = reader.read_u32::<LE>()?;
-        header.part1_begin_offset = reader.read_u32::<LE>()?;
-        header.part2_begin_offset = reader.read_u32::<LE>()?;
-        header.part3_begin_offset = reader.read_u32::<LE>()?;
+        header.packet_name_index_size = reader.read_u32::<LE>()?;
+        header.packet_name_index_offset = reader.read_u32::<LE>()?;
+        header.packet_count = reader.read_u32::<LE>()?;
+        header.packet_table_offset = reader.read_u32::<LE>()?;
+        header.packet_record_stride = reader.read_u32::<LE>()?;
+        header.composite_count = reader.read_u32::<LE>()?;
+        header.composite_table_offset = reader.read_u32::<LE>()?;
+        header.composite_record_stride = reader.read_u32::<LE>()?;
+        header.composite_name_index_size = reader.read_u32::<LE>()?;
+        header.composite_name_index_offset = reader.read_u32::<LE>()?;
+        header.pool_count = reader.read_u32::<LE>()?;
+        header.pool_table_offset = reader.read_u32::<LE>()?;
+        header.pool_record_stride = reader.read_u32::<LE>()?;
+        header.texture_count = reader.read_u32::<LE>()?;
+        header.texture_table_offset = reader.read_u32::<LE>()?;
+        header.texture_record_stride = reader.read_u32::<LE>()?;
+        header.manifest_groups_offset = reader.read_u32::<LE>()?;
+        header.manifest_resources_offset = reader.read_u32::<LE>()?;
+        header.manifest_strings_offset = reader.read_u32::<LE>()?;
 
         // v4+: information_without_manifest_section_size
         // Twinning: Header<4> adds this field after string_manifest_information_section_offset.
@@ -68,30 +68,82 @@ impl<R: Read + Seek> Rsb<R> {
         Ok(Rsb { reader, header })
     }
 
-    pub fn read_file_list(&mut self) -> Result<Vec<FileListInfo>> {
-        let raw = read_file_list::<i32, _>(
+    /// Name dictionaries carry local row numbers, never runtime pool IDs.
+    pub fn read_packet_name_index(&mut self) -> Result<Vec<(String, crate::PacketIndex)>> {
+        Ok(read_dictionary(
+            &mut self.reader,
+            self.header.packet_name_index_offset.into(),
+            self.header.packet_name_index_size.into(),
+        )?)
+    }
+
+    pub fn read_composite_name_index(&mut self) -> Result<Vec<(String, crate::CompositeIndex)>> {
+        Ok(read_dictionary(
+            &mut self.reader,
+            self.header.composite_name_index_offset.into(),
+            self.header.composite_name_index_size.into(),
+        )?)
+    }
+
+    /// Read only the on-disk dictionary. See [Self::read_directory_index]
+    /// when the header omits it or advertises an empty table.
+    pub fn read_resource_index(&mut self) -> Result<Vec<ResourceIndexEntry>> {
+        if self.header.omits_resource_index() {
+            return Ok(Vec::new());
+        }
+        let raw = read_dictionary::<crate::PacketIndex, _>(
             &mut self.reader,
             self.header.resource_path_section_offset as u64,
             self.header.resource_path_section_size as u64,
         )?;
+        if let Some((path, index)) = raw
+            .iter()
+            .find(|(_, index)| index.0 >= self.header.packet_count)
+        {
+            return Err(RsbError::Other(format!(
+                "resource {path} refers to missing packet {}",
+                index.0
+            )));
+        }
         Ok(raw
             .into_iter()
-            .map(|(n, p)| FileListInfo {
-                name_path: n,
-                pool_index: p,
+            .map(|(n, p)| ResourceIndexEntry {
+                path: n,
+                packet_index: p,
             })
             .collect())
+    }
+
+    /// Reconstruct every resource location without inflating packet bodies.
+    /// The returned file list is complete or an error is returned.
+    pub fn read_directory_index(
+        &mut self,
+        infos: &[RsgRecord],
+        source_len: u64,
+    ) -> Result<Vec<ResourceIndexEntry>> {
+        if infos.len() != self.header.packet_count as usize {
+            return Err(RsbError::Other("incomplete RSG record list".into()));
+        }
+        let mut entries = Vec::new();
+        for (index, info) in infos.iter().enumerate() {
+            let start = info.packet_range(source_len)?.start;
+            self.reader.seek(SeekFrom::Start(start))?;
+            let header = crate::RsgHeader::read_from(&mut self.reader)?;
+            let directory = info.read_directory(&mut self.reader, &header, source_len)?;
+            entries.extend(directory.into_resources(crate::PacketIndex(index as u32)));
+        }
+        Ok(entries)
     }
 
     pub fn read_resources_description(
         &mut self,
         _out_folder: &str,
     ) -> Result<ResourcesDescription> {
-        let part1_offset = self.header.part1_begin_offset as u64;
-        let part2_offset = self.header.part2_begin_offset as u64;
-        let part3_offset = self.header.part3_begin_offset as u64;
+        let groups_offset = self.header.manifest_groups_offset as u64;
+        let resources_offset = self.header.manifest_resources_offset as u64;
+        let strings_offset = self.header.manifest_strings_offset as u64;
 
-        self.reader.seek(SeekFrom::Start(part1_offset))?;
+        self.reader.seek(SeekFrom::Start(groups_offset))?;
 
         let mut groups = HashMap::new();
 
@@ -107,11 +159,11 @@ impl<R: Read + Seek> Rsb<R> {
         let mut temp_composites = Vec::new();
 
         // 1st Pass: Read Part 1 (Structure)
-        while self.reader.stream_position()? < part2_offset {
-            let id_offset_part3 = self.reader.read_u32::<LE>()?;
-            let id = read_string_at(&mut self.reader, part3_offset + id_offset_part3 as u64)?;
+        while self.reader.stream_position()? < resources_offset {
+            let id_offset = self.reader.read_u32::<LE>()?;
+            let id = read_string_at(&mut self.reader, strings_offset + id_offset as u64)?;
 
-            let rsg_number = self.reader.read_u32::<LE>()?;
+            let packet_count = self.reader.read_u32::<LE>()?;
 
             let check_val = self.reader.read_u32::<LE>()?;
             if check_val != 0x10 {
@@ -122,7 +174,7 @@ impl<R: Read + Seek> Rsb<R> {
             let mut subgroups = HashMap::new();
             let mut temp_rsgs = Vec::new();
 
-            for _ in 0..rsg_number {
+            for _ in 0..packet_count {
                 let resolution_ratio = self.reader.read_u32::<LE>()?;
                 let mut lang_buf = [0u8; 4];
                 self.reader.read_exact(&mut lang_buf)?;
@@ -130,16 +182,16 @@ impl<R: Read + Seek> Rsb<R> {
                     .trim_matches('\0')
                     .to_string();
 
-                let rsg_id_offset_part3 = self.reader.read_u32::<LE>()?;
+                let packet_name_offset = self.reader.read_u32::<LE>()?;
                 let rsg_id =
-                    read_string_at(&mut self.reader, part3_offset + rsg_id_offset_part3 as u64)?;
+                    read_string_at(&mut self.reader, strings_offset + packet_name_offset as u64)?;
 
                 let resources_number = self.reader.read_u32::<LE>()?;
 
                 let mut resources_offsets = Vec::new();
                 for _ in 0..resources_number {
-                    let info_offset_part2 = self.reader.read_u32::<LE>()?;
-                    resources_offsets.push(info_offset_part2);
+                    let resource_info_offset = self.reader.read_u32::<LE>()?;
+                    resources_offsets.push(resource_info_offset);
                 }
 
                 subgroups.insert(
@@ -177,9 +229,10 @@ impl<R: Read + Seek> Rsb<R> {
             if let Some(group_entry) = groups.get_mut(&comp.id) {
                 for rsg_info in comp.rsg_infos {
                     if let Some(subgroup_entry) = group_entry.subgroups.get_mut(&rsg_info.rsg_id) {
-                        for info_offset_part2 in rsg_info.resources_info_list {
-                            self.reader
-                                .seek(SeekFrom::Start(part2_offset + info_offset_part2 as u64))?;
+                        for resource_info_offset in rsg_info.resources_info_list {
+                            self.reader.seek(SeekFrom::Start(
+                                resources_offset + resource_info_offset as u64,
+                            ))?;
 
                             let _check1 = self.reader.read_u32::<LE>()?; // Should be 0
                             let type_val = self.reader.read_u16::<LE>()? as i32;
@@ -192,11 +245,11 @@ impl<R: Read + Seek> Rsb<R> {
 
                             let res_id = read_string_at(
                                 &mut self.reader,
-                                part3_offset + res_id_offset as u64,
+                                strings_offset + res_id_offset as u64,
                             )?;
                             let res_path = read_string_at(
                                 &mut self.reader,
-                                part3_offset + path_offset as u64,
+                                strings_offset + path_offset as u64,
                             )?;
 
                             let props_num = self.reader.read_u32::<LE>()?;
@@ -204,11 +257,11 @@ impl<R: Read + Seek> Rsb<R> {
                             let mut ptx_info = None;
                             // Older writers emitted [position, position) for an absent PTX block.
                             if ptx_end != ptx_begin {
-                                let begin = part2_offset + u64::from(ptx_begin);
-                                let end = part2_offset + u64::from(ptx_end);
+                                let begin = resources_offset + u64::from(ptx_begin);
+                                let end = resources_offset + u64::from(ptx_end);
                                 if begin != self.reader.stream_position()?
                                     || end < begin + 24
-                                    || end > part3_offset
+                                    || end > strings_offset
                                 {
                                     return Err(RsbError::Other(
                                         "invalid resource texture interval".into(),
@@ -227,7 +280,7 @@ impl<R: Read + Seek> Rsb<R> {
                                 let parent_offset_rel = self.reader.read_u32::<LE>()?;
                                 let parent = read_string_at(
                                     &mut self.reader,
-                                    part3_offset + parent_offset_rel as u64,
+                                    strings_offset + parent_offset_rel as u64,
                                 )?;
 
                                 self.reader.seek(SeekFrom::Start(end))?;
@@ -254,11 +307,11 @@ impl<R: Read + Seek> Rsb<R> {
 
                                 let key = read_string_at(
                                     &mut self.reader,
-                                    part3_offset + key_offset as u64,
+                                    strings_offset + key_offset as u64,
                                 )?;
                                 let val = read_string_at(
                                     &mut self.reader,
-                                    part3_offset + val_offset as u64,
+                                    strings_offset + val_offset as u64,
                                 )?;
                                 properties.insert(key, val);
                             }
@@ -283,11 +336,11 @@ impl<R: Read + Seek> Rsb<R> {
 
     /// Resolve packet storage once after reading the RSG table. The probe
     /// checks a bounded sample of texture data and restores the cursor.
-    pub fn rsg_profile(&mut self, infos: &[RsgInfo]) -> Result<crate::RsgProfile> {
+    pub fn rsg_profile(&mut self, infos: &[RsgRecord]) -> Result<crate::RsgProfile> {
         crate::RsgProfile::detect(&mut self.reader, self.header.version, infos, u64::MAX)
     }
 
-    pub fn extract_packet(&mut self, info: &RsgInfo) -> Result<Vec<u8>> {
+    pub fn extract_packet(&mut self, info: &RsgRecord) -> Result<Vec<u8>> {
         if info.rsg_length == 0 {
             return Ok(Vec::new());
         }

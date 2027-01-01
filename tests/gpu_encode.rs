@@ -11,7 +11,11 @@ use rsb_archive::{
 };
 
 fn packed() -> impl Iterator<Item = PtxFormat> {
-    (0..4).chain(21..24).chain(200..211).map(PtxFormat::from)
+    (0..4)
+        .chain(21..24)
+        .chain([149])
+        .chain(200..211)
+        .map(PtxFormat::from)
 }
 
 fn pixels(stride: u32, h: u32) -> Vec<u8> {
@@ -67,7 +71,7 @@ fn writes_every_packed_format_with_odd_strides_and_partial_tiles() {
                 let mut options = PtxEncodeOptions::new(format);
                 options.channel_order = order;
                 options.row_pitch = format.bytes_per_pixel().map(|bpp| w * bpp + extra);
-                compare(&codec, surface, options, EncodeBackend::ComputeFast).await;
+                compare(&codec, surface, options, EncodeBackend::Compute).await;
                 if pad == 0 {
                     let expected =
                         PtxEncoder::encode_surface(surface, PtxEncodeOptions::new(format)).unwrap();
@@ -75,7 +79,7 @@ fn writes_every_packed_format_with_odd_strides_and_partial_tiles() {
                         .encode_fast_rgba8(&src, w, h, GpuEncodeOptions::new(format))
                         .await
                         .unwrap();
-                    assert_eq!(fast.backend, EncodeBackend::ComputeFast);
+                    assert_eq!(fast.backend, EncodeBackend::Compute);
                     assert_eq!(fast.data, expected);
                 }
             }
@@ -108,7 +112,7 @@ fn limited_buffers_preserve_tile_order_and_separate_alpha_planes() {
         ]) {
             let mut options = PtxEncodeOptions::new(format);
             options.row_pitch = format.bytes_per_pixel().map(|bpp| w * bpp + 3);
-            compare(&codec, surface, options, EncodeBackend::ComputeFast).await;
+            compare(&codec, surface, options, EncodeBackend::Compute).await;
         }
         let mut options = PtxEncodeOptions::new(PtxFormat::A8);
         options.row_pitch = Some(5121);
@@ -185,7 +189,7 @@ fn edits_only_changed_blocks_and_preserves_packed_padding() {
                 .replace_packed_region(&payload, 20, 3, patch)
                 .await
                 .unwrap();
-            assert_eq!(result.backend, EncodeBackend::ComputeFast);
+            assert_eq!(result.backend, EncodeBackend::Compute);
             assert_eq!(
                 result.data,
                 PtxEncoder::replace_packed_region(&payload, 20, 3, patch).unwrap()
@@ -219,7 +223,7 @@ fn edits_only_changed_blocks_and_preserves_packed_padding() {
                 .replace_etc1_region(&payload, 20, 3, patch)
                 .await
                 .unwrap();
-            assert_eq!(result.backend, EncodeBackend::ComputeFast);
+            assert_eq!(result.backend, EncodeBackend::Compute);
             assert_eq!(
                 result.data,
                 PtxEncoder::replace_etc1_region(&payload, 20, 3, patch).unwrap()
@@ -246,12 +250,17 @@ fn pvrtc_strips_use_the_neighbors_across_strips_and_at_both_seams() {
             let stride = w * 4 + 1;
             let src = pixels(stride, h);
             let surface = Rgba8Surface::new(&src, w, h, stride).unwrap();
-            for format in [PtxFormat::Pvrtc4BppRgba, PtxFormat::Pvrtc4BppRgbaA8] {
+            for format in [
+                PtxFormat::Pvrtc1Rgba2Bpp,
+                PtxFormat::Pvrtc1Rgba4Bpp,
+                PtxFormat::Pvrtc1Rgb4BppA8,
+                PtxFormat::Bgra8A8,
+            ] {
                 compare(
                     &codec,
                     surface,
                     PtxEncodeOptions::new(format),
-                    EncodeBackend::ComputeFast,
+                    EncodeBackend::Compute,
                 )
                 .await;
             }

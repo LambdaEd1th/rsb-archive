@@ -1,7 +1,7 @@
 use super::{PackedRsgInfo, RsbPlanEdit, RsgPlanEdit};
 use crate::schema::names::validate_storage_name;
 use crate::{
-    Result, RsbError, RsbHeader, RsgInfo, RsgPart, path_key, validate_dictionary_name,
+    Result, RsbError, RsbHeader, RsgPart, RsgRecord, path_key, validate_dictionary_name,
     validate_packet_name,
 };
 use std::collections::{HashMap, HashSet};
@@ -14,7 +14,10 @@ pub(super) struct Changes<'a> {
 
 impl PackedRsgInfo {
     pub(super) fn texture_count(&self) -> u32 {
-        self.files.iter().filter(|(_, id)| id.is_some()).count() as u32
+        self.files
+            .iter()
+            .filter(|file| file.texture.is_some())
+            .count() as u32
     }
 
     fn validate(&self, name: &str) -> Result<()> {
@@ -24,7 +27,7 @@ impl PackedRsgInfo {
         self.header
             .profile
             .validate(self.header.version, self.header.flags)?;
-        if self.length < crate::RsgHeader::SIZE || self.length > u32::MAX as usize {
+        if self.length < crate::RsgHeader::PARSED_PREFIX_SIZE || self.length > u32::MAX as usize {
             return Err(RsbError::Other("invalid packed RSG length".into()));
         }
         self.header.directory_range(self.length)?;
@@ -33,7 +36,8 @@ impl PackedRsgInfo {
         }
         let mut paths = HashSet::new();
         let mut ids = HashSet::new();
-        for (path, id) in &self.files {
+        for file in &self.files {
+            let path = &file.disk_path;
             validate_dictionary_name(path)?;
             let key = path_key(path);
             if key.is_empty() || !paths.insert(key) {
@@ -41,11 +45,12 @@ impl PackedRsgInfo {
                     "RSG packet {name} contains an empty or duplicate path {path}"
                 )));
             }
-            if let Some(id) = id
-                && !ids.insert(*id)
+            if let Some(texture) = &file.texture
+                && !ids.insert(texture.entry.local_texture_index)
             {
                 return Err(RsbError::Other(format!(
-                    "duplicate texture ID {id} in {name}"
+                    "duplicate texture ID {} in {name}",
+                    texture.entry.local_texture_index
                 )));
             }
         }
@@ -60,7 +65,7 @@ impl PackedRsgInfo {
 
 pub(super) fn changes<'a>(
     header: &RsbHeader,
-    infos: &[RsgInfo],
+    infos: &[RsgRecord],
     edit: &'a RsbPlanEdit,
 ) -> Result<Changes<'a>> {
     let mut edits = HashMap::new();
@@ -79,7 +84,7 @@ pub(super) fn changes<'a>(
         }
         if let Some(payload) = &item.payload {
             payload.validate(&item.name)?;
-            structural |= payload.texture_count() != info.ptx_number;
+            structural |= payload.texture_count() != info.texture_count;
         }
     }
     for &i in &edit.removed_packets {
@@ -94,30 +99,12 @@ pub(super) fn changes<'a>(
             "structural edits require standard RSG, composite and AutoPool strides".into(),
         ));
     }
-    let mut names = HashSet::new();
-    let mut register = |name: &str| -> Result<()> {
-        if !names.insert(name.to_ascii_lowercase()) {
-            return Err(RsbError::Other(format!(
-                "RSG packet name {name} collides with another archive entry"
-            )));
-        }
-        Ok(())
-    };
-    for (i, info) in infos.iter().enumerate() {
-        if !removed.contains(&i) {
-            register(edits.get(&i).map_or(&info.name, |p| &p.name))?;
-        }
-    }
     for item in &edit.added_packets {
         validate_packet_name(&item.name, false)?;
-        register(&item.name)?;
         if let Some(group) = &item.group {
             validate_storage_name(&group.name)?;
             if !group.is_composite {
                 validate_storage_name(&format!("{}_CompositeShell", group.name))?;
-            }
-            if group.category[1].len() > 4 || group.category[1].contains('\0') {
-                return Err(RsbError::Other("invalid RSG locale".into()));
             }
         }
         item.payload.validate(&item.name)?;

@@ -23,6 +23,7 @@ fn pack_pixel(x: u32, y: u32) -> u32 {
     let a = v >> 24u;
     let l = (r + g + b) / 3u;
     switch p.format {
+        case 149u: { return b | (g << 8u) | (r << 16u) | 0xff000000u; }
         case 0u, 208u: {
             let bgra = (v & 0xff00ff00u) | b | (r << 16u);
             return select(v, bgra, p.bgra != 0u || p.format == 208u);
@@ -51,7 +52,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let words_per_row = (p.pitch - 1u) / 4u + 1u;
     if (gid.x >= words_per_row || gid.y > (arrayLength(&bytes) - 1u) / words_per_row) { return; }
     let word = gid.y * words_per_row + gid.x;
-    if (word >= arrayLength(&bytes)) { return; }
+    if (word >= arrayLength(&bytes) || (p.format == 149u && word >= p.width * p.height)) { return; }
 
     if (p.tiled != 0u) {
         // Each 32x32 tile contains 512 pairs of little-endian u16 values.
